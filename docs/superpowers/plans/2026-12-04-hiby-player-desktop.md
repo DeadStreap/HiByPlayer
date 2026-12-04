@@ -1,4 +1,4 @@
-# HiBy Пульт Desktop Implementation Plan
+# HiByPlayer Desktop Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -128,7 +128,7 @@ Expected: `smoke: OK`.
 - [ ] **Step 5: Проверить окно вручную**
 
 Run: `.venv/bin/python app.py`
-Expected: открывается окно «HiBy Пульт», экран подключения, закрытие завершает процесс.
+Expected: открывается окно «HiByPlayer», экран подключения, закрытие завершает процесс.
 
 - [ ] **Step 6: Commit**
 
@@ -158,7 +158,7 @@ git commit -m "feat: add pywebview desktop shell"
 - [ ] **Step 2: Написать spec и скрипты сборки**
 
 - onefile, `console=False`, `upx=False`, иконка.
-- macOS: `BUNDLE` с `CFBundleDisplayName=HiBy Пульт`.
+- macOS: `BUNDLE` с `CFBundleDisplayName=HiByPlayer`.
 - Windows: `build_windows.bat` создаёт venv Python 3.12 (fallback 3.11/3), ставит `requirements-build.txt`, запускает PyInstaller.
 - macOS: `build_macos.sh` использует `python3.11`/`python3.12`/`python3`.
 

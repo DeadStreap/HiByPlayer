@@ -55,7 +55,7 @@ if sys.platform == "darwin":
         icon=icon,
         bundle_identifier="com.deadstreap.hibyplayer",
         info_plist={
-            "CFBundleDisplayName": "HiBy Пульт",
+            "CFBundleDisplayName": "HiByPlayer",
             "CFBundleName": "HiByPlayer",
             "NSHighResolutionCapable": True,
         },

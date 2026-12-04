@@ -1,4 +1,4 @@
-"""Настольная оболочка HiBy Пульт: мост server.py + окно pywebview."""
+"""Настольная оболочка HiByPlayer: мост server.py + окно pywebview."""
 
 import argparse
 import json
@@ -11,7 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-APP_NAME = "HiBy Пульт"
+APP_NAME = "HiByPlayer"
 DEFAULT_PORT = 8080
 
 
@@ -187,7 +187,7 @@ def main(argv=None):
     try:
         return run(debug=args.debug)
     except Exception as e:
-        show_error("Не удалось запустить HiBy Пульт.\n\n%s\n\nЛог: %s"
+        show_error("Не удалось запустить HiByPlayer.\n\n%s\n\nЛог: %s"
                    % (e, data_dir() / "app.log"))
         return 1
 
