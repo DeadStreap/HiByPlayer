@@ -207,6 +207,12 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 }
 .card:hover .art .playover { opacity: 1; transform: none; }
 .card .art .playover svg { width: 18px; height: 18px; fill: currentColor; margin-left: 2px; }
+/* реальные обложки поверх градиентной плитки: fade-in после загрузки */
+.art img, .thumb img {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: cover; opacity: 0; transition: opacity .3s ease;
+}
+.art img.loaded, .thumb img.loaded { opacity: 1; }
 .card .cname { margin: 10px 2px 2px; font-size: 14px; font-weight: 600; letter-spacing: -.01em;
                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card .csub { margin: 0 2px; font-size: 13px; color: var(--text2);
@@ -227,6 +233,7 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
   font-size: 13px; color: var(--text2); font-variant-numeric: tabular-nums;
 }
 .row .thumb {
+  position: relative; overflow: hidden;
   width: 40px; height: 40px; border-radius: 7px; flex: none;
   display: grid; place-items: center; color: rgba(255,255,255,.85);
   font-size: 16px; font-weight: 700;
@@ -632,6 +639,53 @@ function setFill(r) {
   r.style.setProperty("--fill", (r.max > 0 ? (r.value / r.max) * 100 : 0) + "%");
 }
 
+/* ======================================================= обложки из сети */
+/* Плеер отдаёт обложку только играющего трека; остальное мост добирает из
+   кеша / локальной папки / iTunes / Deezer. Загружаем лениво: обложки,
+   попавшие в область экрана (+320px запас), через очередь не более трёх
+   параллельно; промах → плитка-градиент остаётся. */
+const coverApi = (p) => "/api/album-cover?" +
+  new URLSearchParams(Object.entries(p).filter(([, v]) => v));
+function albumFromUri(uri) {
+  const m = /@\[05\]([^\[\]#]*)$/.exec(uri);
+  return m ? m[1] : "";
+}
+function artistFromUri(uri) {
+  const m = /@\[03\]([^@\[\]]*)@/.exec(uri);
+  return m ? m[1] : "";
+}
+let coverObserver = null, coverQueue = [], coverActive = 0;
+function initCoverObserver() {
+  if (coverObserver || typeof IntersectionObserver !== "function") return;
+  coverObserver = new IntersectionObserver((entries) => {
+    for (const en of entries) if (en.isIntersecting) {
+      coverObserver.unobserve(en.target);
+      queueCover(en.target);
+    }
+  }, { rootMargin: "320px" });
+}
+function applyCover(img) {
+  initCoverObserver();
+  if (coverObserver) coverObserver.observe(img);
+  else queueCover(img);
+}
+function queueCover(img) {
+  if (img.dataset.queued) return;
+  img.dataset.queued = "1";
+  coverQueue.push(img);
+  pumpCovers();
+}
+function pumpCovers() {
+  function done() { coverActive--; pumpCovers(); }
+  while (coverActive < 3 && coverQueue.length) {
+    const img = coverQueue.shift();
+    coverActive++;
+    img.onload = () => { img.classList.add("loaded"); done(); };
+    img.onerror = () => { img.remove(); done(); };
+    img.src = img.dataset.src;
+  }
+}
+
 /* ======================================================= состояние */
 function render(s) {
   const prev = S; S = s;
@@ -676,7 +730,9 @@ function render(s) {
   if (s.progress != null && (s.progress !== prev.progress || s.progress_at !== prev.progress_at)) {
     posBase = s.progress; posAt = performance.now();
   }
-  if (s.cover_version !== prev.cover_version || linked !== prev.connected) updateCover();
+  if (s.cover_version !== prev.cover_version || linked !== prev.connected ||
+      (m.album || "") !== ((prev.meta || {}).album || "") ||
+      (m.title || "") !== ((prev.meta || {}).title || "")) updateCover();
   if (s.play_error && s.play_error !== lastPlayError && lastPlayError !== null) {
     toast("Ошибка воспроизведения (код " + s.play_error + ")");
   }
@@ -707,14 +763,36 @@ function errText(e) {
 }
 
 function updateCover() {
-  const has = S.connected && S.cover_version;
-  const url = has ? "/api/cover?v=" + S.cover_version : "";
-  for (const id of ["np-cover", "ov-cover"]) {
-    const el = $(id);
-    if (url) { el.style.backgroundImage = "url(" + url + ")"; el.textContent = ""; }
-    else { el.style.backgroundImage = artStyle(S.meta && S.meta.title || "♪"); el.textContent = "♪"; }
+  /* цепочка источников: обложка с плеера → альбом из сети → трек из сети → плитка */
+  const m = S.meta || {};
+  const chain = [];
+  if (S.connected && S.cover_version) chain.push("/api/cover?v=" + S.cover_version);
+  if (m.album) chain.push(coverApi({ album: m.album, artist: m.artist }));
+  if (m.title) chain.push(coverApi({ song: m.title, artist: m.artist }));
+  tryCoverChain(chain, 0);
+}
+function tryCoverChain(chain, i) {
+  if (i >= chain.length) {
+    const name = (S.meta && S.meta.title) || "♪";
+    for (const id of ["np-cover", "ov-cover"]) {
+      const el = $(id);
+      el.style.backgroundImage = artStyle(name);
+      el.textContent = "♪";
+    }
+    $("ov-bg").style.backgroundImage = "";
+    return;
   }
-  $("ov-bg").style.backgroundImage = url ? "url(" + url + ")" : "";
+  const url = chain[i], probe = new Image();
+  probe.onload = () => {
+    for (const id of ["np-cover", "ov-cover"]) {
+      const el = $(id);
+      el.style.backgroundImage = "url(" + url + ")";
+      el.textContent = "";
+    }
+    $("ov-bg").style.backgroundImage = "url(" + url + ")";
+  };
+  probe.onerror = () => tryCoverChain(chain, i + 1);
+  probe.src = url;
 }
 
 function tick() {
@@ -998,12 +1076,22 @@ function actBtn(label, fn, ghost) {
 function cardCell(v, it) {
   const b = document.createElement("button");
   b.className = "card";
+  /* обложка — только там, где карточка действительно альбом: списки артистов,
+     жанров и плейлистов остаются с плитками */
+  const isAlbumCard = catOf(v.uri) === "05" || /@\[05\]$/.test(v.uri);
   const sub = isFiles(v.uri) ? "" :
     v.uri === "2#0@[06]\\" ? "" :
     (it.data ? it.data + " " + plural(it.data, "трек", "трека", "треков") : "");
   b.innerHTML = '<div class="art" style="' + artStyle(it.name) + '"><span class="letter"></span>' +
     '<span class="playover"><svg><use href="#i-play"/></svg></span></div>' +
     '<div class="cname"></div><div class="csub"></div>';
+  if (isAlbumCard) {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.dataset.src = coverApi({ album: it.name, artist: artistFromUri(v.uri) });
+    b.querySelector(".art").prepend(img);
+    applyCover(img);
+  }
   b.querySelector(".letter").textContent = (it.name || "♪").trim().charAt(0).toUpperCase();
   b.querySelector(".cname").textContent = it.name || "(без названия)";
   b.querySelector(".csub").textContent = sub;
@@ -1024,6 +1112,13 @@ function songRow(v, it, i) {
   b.querySelector(".idx").textContent = i + 1;
   b.dataset.index = i + 1;
   b.querySelector(".thumb").textContent = (it.name || "♪").trim().charAt(0).toUpperCase();
+  const album = albumFromUri(v.uri);
+  const img = document.createElement("img");
+  img.alt = "";
+  img.dataset.src = album ? coverApi({ album, artist: artistFromUri(v.uri) })
+                          : coverApi({ song: it.name, artist: it.artist });
+  b.querySelector(".thumb").prepend(img);
+  applyCover(img);
   b.querySelector(".meta b").textContent = it.name || "(без названия)";
   b.querySelector(".meta span").textContent = it.artist || "";
   b.querySelector(".badge").textContent = it.sample_bits && it.sample_rate

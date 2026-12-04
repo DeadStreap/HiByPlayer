@@ -21,6 +21,8 @@ API (JSON, если не указано иное):
   GET  /api/events            SSE, событие "state" при каждом изменении
   GET  /api/devices           плееры, найденные UDP-обнаружением
   GET  /api/cover?v=          обложка играющего трека (image/jpeg|png)
+  GET  /api/album-cover?album=&artist= | ?song=&artist=
+                              обложка из кеша/локальной папки/iTunes/Deezer
   GET  /api/list?uri=&start=&count=[&size=]   страница списка медиатеки
   GET  /api/meta?uri=&uuid=   полные теги трека
   GET  /api/tracks?dir=&file= вложенные треки CUE/ISO
@@ -30,6 +32,7 @@ API (JSON, если не указано иное):
                            next|prev|volume|seek|mode|refresh
   POST /api/play       {"uri","uuid"} | {"uri","index"} | {"dir","file","track"}
 """
+import hashlib
 import json
 import os
 import queue
@@ -38,9 +41,10 @@ import struct
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 # ------------------------------------------------------------------ константы
 WIFI_PORT = 4001            # TCP-канал управления; же порт у UDP-multicast
@@ -546,6 +550,287 @@ class Discovery:
             return sorted(self.devices.values(), key=lambda d: d["name"])
 
 
+# ------------------------------------------------------------- обложки альбомов
+def _norm_tokens(s):
+    """Нижний регистр без пунктуации, набор значимых слов."""
+    clean = "".join(ch if (ch.isalnum() or ch.isspace()) else " " for ch in (s or "").lower())
+    return set(clean.split()) - {"the", "a", "an"}
+
+
+class CoverStore:
+    """Обложки неиграющих альбомов.
+
+    HiByLink отдаёт обложку только для играющего трека (сигнал 0x1104), команды
+    «обложка по uuid альбома» в протоколе нет — её нет и у официального
+    приложения. Поэтому для остальной медиатеки, по порядку:
+      1) дисковый кеш рядом с server.py (переживает перезапуски);
+      2) локальная папка с музыкой: cover.jpg / folder.jpg и т.п.
+         (HIBY_LOCAL_MUSIC_DIR, работает офлайн);
+      3) Deezer Search API (без ключа);
+      4) iTunes Search API (без ключа, 600×600).
+    Промахи помечаются файлом *.miss, чтобы не долбить API впустую.
+    """
+
+    TIMEOUT = 6
+    NICE_GAP = 0.15                       # пауза между запросами к внешним API
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.mem = {}                     # key → bytes | None (включая промахи)
+        self.inflight = {}                # key → Event (дедупликация параллельных)
+        self.hints = {}                   # альбом → артист (из метаданных играющих)
+        self.dir_index = None             # ленивый индекс HIBY_LOCAL_MUSIC_DIR
+        self.gap_lock = threading.Lock()
+        self._last_http = 0.0
+
+    # --- открытый интерфейс
+    def get(self, album, artist=None):
+        if not album:
+            return None
+        artist = artist or self._hint(album) or self._player_artist(album) or ""
+        return self._through(self.key_of(album, artist),
+                             lambda: self._resolve_album(album, artist))
+
+    def _player_artist(self, album):
+        """Артист альбома — от плеера: в списках альбомов протокол артиста не
+        передаёт, зато первый трек альбома его содержит. Точный артист резко
+        снижает число ложных совпадений во внешних каталогах."""
+        try:
+            link = PLAYER.require()
+            r = link.call(A_LIST_ITEMS, [("s", "2#1@[05]" + album), ("u", 0), ("u", 0)],
+                          wait=5)
+            if r and len(r) > 1 and r[1]:
+                artist = dict(zip(SONG_FIELDS, r[1][0])).get("artist")
+                if artist:
+                    self.learn(album, artist)
+                    return artist
+        except Exception:
+            pass                          # плеер недоступен — ищем как есть
+        return None
+
+    def get_song(self, name, artist=None):
+        if not name:
+            return None
+        artist = artist or ""
+        return self._through(self.key_of("\x02song:" + name, artist),
+                             lambda: self._resolve_song(name, artist))
+
+    def learn(self, album, artist):
+        """Запоминаем «альбом → артист» из тегов играющих треков: списки альбомов
+        протоколом передаются без артиста, а подсказка резко улучшает поиск."""
+        if album and artist:
+            with self.lock:
+                self.hints.setdefault(" ".join(sorted(_norm_tokens(album))), artist)
+
+    # --- ключи и кеш
+    @staticmethod
+    def key_of(album, artist):
+        a = " ".join(sorted(_norm_tokens(album)))
+        r = " ".join(sorted(_norm_tokens(artist)))
+        return hashlib.sha1((r + "\x1f" + a).encode("utf-8")).hexdigest()
+
+    def _hint(self, album):
+        with self.lock:
+            return self.hints.get(" ".join(sorted(_norm_tokens(album))))
+
+    def _through(self, key, resolve_fn):
+        with self.lock:
+            if key in self.mem:
+                return self.mem[key]
+            disk = self._disk(key)
+            if disk == "miss":
+                self.mem[key] = None
+                return None
+            if disk:
+                data = self._read(disk)
+                self.mem[key] = data
+                return data
+            ev = self.inflight.get(key)
+            owner = ev is None
+            if owner:
+                ev = self.inflight[key] = threading.Event()
+        if not owner:
+            ev.wait(20)                   # наш запрос уже выполняется — ждём
+            return self.mem.get(key)
+        try:
+            data = resolve_fn() or None
+        except Exception as e:
+            # сетевой сбой: промах НЕ кешируем, следующий запрос повторит попытку
+            log("обложка не найдена:", e)
+            with self.lock:
+                self.mem[key] = None
+                ev = self.inflight.pop(key)
+            ev.set()
+            return None
+        with self.lock:
+            self.mem[key] = data
+            ev = self.inflight.pop(key)
+        self._write(key, data)            # None → файл .miss: каталог не нашёл такой альбом
+        ev.set()
+        return data
+
+    @staticmethod
+    def _disk(key):
+        for ext in (".jpg", ".png", ".webp"):
+            p = COVERS_DIR / (key + ext)
+            if p.exists():
+                return p
+        if (COVERS_DIR / (key + ".miss")).exists():
+            return "miss"
+        return None
+
+    @staticmethod
+    def _read(p):
+        try:
+            data = p.read_bytes()
+            return data if len(data) > 64 else None
+        except OSError:
+            return None
+
+    def _write(self, key, data):
+        try:
+            COVERS_DIR.mkdir(parents=True, exist_ok=True)
+            if data:
+                ext = (".png" if data[:4] == b"\x89PNG"
+                       else ".webp" if data[:4] == b"RIFF" else ".jpg")
+                tmp = COVERS_DIR / (key + ".part")
+                tmp.write_bytes(data)
+                tmp.replace(COVERS_DIR / (key + ext))
+            else:
+                (COVERS_DIR / (key + ".miss")).touch()
+        except OSError as e:
+            log("кеш обложек не записан:", e)
+
+    # --- источники
+    def _resolve_album(self, album, artist):
+        data = self._local_cover(album)
+        if data:
+            return data
+        q = quote((artist + " " + album).strip())
+        try:
+            data = self._deezer(q, album, artist, "album")
+        except Exception as e:
+            log("Deezer недоступен:", e)
+            data = None
+        if data:
+            return data
+        return self._itunes(q, album, artist, "album")
+
+    def _resolve_song(self, name, artist):
+        data = self._local_cover(name)
+        if data:
+            return data
+        q = quote((name + " " + (artist or "")).strip())
+        try:
+            data = self._deezer(q, name, artist, "track")
+        except Exception as e:
+            log("Deezer недоступен:", e)
+            data = None
+        if data:
+            return data
+        return self._itunes(q, name, artist, "song")
+
+    def _http(self, url, timeout=TIMEOUT):
+        with self.gap_lock:               # вежливый темп запросов
+            wait = self.NICE_GAP - (time.time() - self._last_http)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_http = time.time()
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (HiByWebRemote)"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+
+    def _json(self, url):
+        return json.loads(self._http(url).decode("utf-8", "replace"))
+
+    @staticmethod
+    def _pick(cands, want_artist, want_title):
+        """cands: [(артист, название, url)] → url наиболее правдоподобного."""
+        want_a, want_t = _norm_tokens(want_artist), _norm_tokens(want_title)
+        both = title_only = None
+        for a, t, url in cands:
+            if not url:
+                continue
+            low_a, low_t = (a or "").lower(), (t or "").lower()
+            ok_a = bool(want_a and (want_a & _norm_tokens(a) or " ".join(want_a) in low_a))
+            ok_t = bool(want_t and (want_t & _norm_tokens(t) or " ".join(want_t) in low_t))
+            if ok_a and ok_t:
+                both = both or url
+            if ok_t:
+                title_only = title_only or url    # сборники: совпадение альбома важнее
+        return both or title_only
+
+    def _itunes(self, q, title, artist, entity):
+        js = self._json("https://itunes.apple.com/search?term=" + q +
+                        "&entity=" + entity + "&limit=5")
+        cands = []
+        for r in js.get("results", []):
+            art = (r.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
+            t = r.get("collectionName") if entity == "album" else r.get("trackName")
+            cands.append((r.get("artistName") or "", t or "", art))
+        pick = self._pick(cands, artist, title)
+        return self._http(pick, timeout=10) if pick else None
+
+    def _deezer(self, q, title, artist, kind):
+        js = self._json("https://api.deezer.com/search/%s?q=%s&limit=5"
+                        % ("album" if kind == "album" else "track", q))
+        cands = []
+        for d in js.get("data", []):
+            art = ((d.get("album") or d).get("cover_xl")
+                   or (d.get("album") or d).get("cover_big")
+                   or (d.get("album") or d).get("cover_medium"))
+            cands.append(((d.get("artist") or {}).get("name") or "",
+                          d.get("title") or "", art))
+        pick = self._pick(cands, artist, title)
+        return self._http(pick, timeout=10) if pick else None
+
+    # --- локальная папка
+    @staticmethod
+    def _dir_key(name):
+        return " ".join(sorted(_norm_tokens(name)))
+
+    def _local_index(self):
+        with self.lock:
+            if self.dir_index is not None:
+                return self.dir_index
+            idx = {}
+            if LOCAL_MUSIC_DIR and os.path.isdir(LOCAL_MUSIC_DIR):
+                for root, dirs, _files in os.walk(LOCAL_MUSIC_DIR):
+                    if os.path.relpath(root, LOCAL_MUSIC_DIR).count(os.sep) >= 3:
+                        dirs[:] = []          # глубина 3 хватает: артист/альбом
+                        continue
+                    idx.setdefault(self._dir_key(os.path.basename(root)), root)
+            self.dir_index = idx
+            return idx
+
+    def _local_cover(self, album):
+        idx = self._local_index()
+        if not idx:
+            return None
+        key = self._dir_key(album)
+        root = idx.get(key)
+        if not root and key:                  # «…(Deluxe Edition)» и т.п.
+            for k, v in idx.items():
+                if key in k or k in key:
+                    root = v
+                    break
+        if not root:
+            return None
+        best = None
+        try:
+            for f in sorted(os.listdir(root)):
+                low = f.lower()
+                if not low.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    continue
+                stem = os.path.splitext(low)[0]
+                if stem in ("cover", "folder", "front", "album", "art") or stem.startswith("cover"):
+                    return self._read(Path(root) / f)
+                best = best or (Path(root) / f)
+        except OSError:
+            return None
+        return self._read(best) if best else None
+
+
 # ---------------------------------------------------------------- сессия плеера
 class Hub:
     """Fan-out снапшотов состояния подписчикам SSE."""
@@ -730,6 +1015,8 @@ class Player:
             elif isinstance(v, list) and v:
                 meta = v[0]
             self._update(meta=meta)
+            if isinstance(meta, dict):
+                COVERSTORE.learn(meta.get("album"), meta.get("artist"))
         elif action == A_COVER:
             with self.lock:
                 self.cover = v if isinstance(v, (bytes, bytearray)) and v else None
@@ -828,11 +1115,15 @@ DEFAULT_HOST = os.environ.get("HIBY_HOST", "").strip()
 AUTO_RECONNECT = os.environ.get("HIBY_AUTO_RECONNECT", "1") != "0"
 DISCOVERY_ON = os.environ.get("HIBY_DISCOVERY", "1") != "0"
 VERBOSE = os.environ.get("HIBY_VERBOSE", "0") == "1"
+COVERS_ON = os.environ.get("HIBY_COVERS", "1") != "0"
+COVERS_DIR = Path(os.environ.get("HIBY_COVER_CACHE") or str(STATIC / "cover_cache"))
+LOCAL_MUSIC_DIR = os.environ.get("HIBY_LOCAL_MUSIC_DIR", "").strip() or None
 
 HUB = Hub()
 PLAYER = Player(HUB, default_host=DEFAULT_HOST or None,
                 auto_reconnect=AUTO_RECONNECT, verbose=VERBOSE)
 DISCO = Discovery(enabled=DISCOVERY_ON)
+COVERSTORE = CoverStore()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -886,6 +1177,7 @@ class Handler(BaseHTTPRequestHandler):
                                                        "errors": DISCO.errors}),
             "/api/events": self._events,
             "/api/cover": self._cover,
+            "/api/album-cover": self._album_cover,
             "/api/list": self._list,
             "/api/meta": self._meta,
             "/api/tracks": self._tracks,
@@ -903,6 +1195,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "no cover"})
         ctype = "image/png" if img[:4] == b"\x89PNG" else "image/jpeg"
         self._send(200, bytes(img), ctype)
+
+    def _album_cover(self, q):
+        if not COVERS_ON:
+            return self._send(404, {"error": "covers disabled"})
+        album, song = q.get("album") or "", q.get("song") or ""
+        artist = q.get("artist") or ""
+        if not album and not song:
+            raise ValueError("нужен album или song")
+        data = COVERSTORE.get(album, artist) if album else COVERSTORE.get_song(song, artist)
+        if not data:
+            return self._send(404, {"error": "no cover"})
+        etag = '"%s"' % hashlib.sha1(data).hexdigest()[:20]
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.end_headers()
+            return
+        ctype = ("image/png" if data[:4] == b"\x89PNG"
+                 else "image/webp" if data[:4] == b"RIFF" else "image/jpeg")
+        self._send(200, data, ctype, {"Cache-Control": "public, max-age=31536000, immutable",
+                                      "ETag": etag})
 
     def _events(self, q):
         self.send_response(200)
