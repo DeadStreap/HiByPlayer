@@ -96,8 +96,19 @@ def start_bridge(port=DEFAULT_PORT):
     raise RuntimeError("не удалось занять локальный порт")
 
 
+def say(text, stream=None):
+    """У оконного exe stdout/stderr могут быть None — печать не должна падать."""
+    stream = stream or sys.stdout
+    if stream is None:
+        return
+    try:
+        print(text, file=stream, flush=True)
+    except OSError:
+        pass
+
+
 def show_error(text):
-    print(text, file=sys.stderr)
+    say(text, sys.stderr)
     try:
         if sys.platform == "win32":
             import ctypes
@@ -153,7 +164,7 @@ def smoke_test():
     finally:
         server.PLAYER.close()
         srv.shutdown()
-    print("smoke: OK")
+    say("smoke: OK")
     return 0
 
 
@@ -169,7 +180,7 @@ def main(argv=None):
         try:
             return smoke_test()
         except Exception as e:
-            print("smoke: FAIL:", e, file=sys.stderr)
+            say("smoke: FAIL: %s" % e, sys.stderr)
             return 1
 
     setup_logging()
