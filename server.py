@@ -902,13 +902,31 @@ class Player:
             self._drop_link()
             self.host = host
             self.want_connected = True
-        return self._open()
+        ok = self._open()
+        if ok:
+            _save_config(host=host)
+        else:
+            with self.lock:
+                self.want_connected = False
+        return ok
 
     def disconnect(self):
         with self.lock:
             self.want_connected = False
             self._drop_link()
         self._update(connected=False, connecting=False, error=None)
+
+    def close(self):
+        """Закрыть сокет, не отправляя A_DISCONNECT: музыка на плеере продолжается."""
+        with self.lock:
+            self.want_connected = False
+            link, self.link = self.link, None
+            if link:
+                link.on_close = None
+                try:
+                    link.sock.close()
+                except OSError:
+                    pass
 
     def _drop_link(self):
         link, self.link = self.link, None
@@ -1030,7 +1048,12 @@ class Player:
             log("сигнал", hex(action), vals)
 
     def _worker(self):
-        """Переподключение при обрыве; страховочный опрос прогресса и статуса."""
+        """Одна попытка на старте; переподключение только после успешного сеанса."""
+        if self.want_connected and self.host:
+            self._open()
+            if not self.state.get("connected"):
+                with self.lock:
+                    self.want_connected = False
         last_try = last_full = last_tick = 0
         while True:
             time.sleep(1)
@@ -1108,10 +1131,38 @@ class Player:
 
 
 # ---------------------------------------------------------------------- HTTP
-STATIC = Path(__file__).resolve().parent
+STATIC = Path(os.environ.get("HIBY_STATIC") or str(Path(__file__).resolve().parent))
 WEB_PORT = int(os.environ.get("WEB_PORT", "8080"))
 WEB_BIND = os.environ.get("WEB_BIND", "0.0.0.0")
-DEFAULT_HOST = os.environ.get("HIBY_HOST", "").strip()
+
+
+def _config_path():
+    return Path(os.environ.get("HIBY_CONFIG") or str(STATIC / "config.json"))
+
+
+def _load_config():
+    try:
+        data = json.loads(_config_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_config(**values):
+    path = _config_path()
+    try:
+        data = _load_config()
+        data.update(values)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as e:
+        log("не удалось сохранить настройки:", e)
+
+
+DEFAULT_HOST = (os.environ.get("HIBY_HOST", "").strip()
+                or str(_load_config().get("host") or ""))
 AUTO_RECONNECT = os.environ.get("HIBY_AUTO_RECONNECT", "1") != "0"
 DISCOVERY_ON = os.environ.get("HIBY_DISCOVERY", "1") != "0"
 VERBOSE = os.environ.get("HIBY_VERBOSE", "0") == "1"
@@ -1290,9 +1341,15 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, PLAYER.play(self._json_body()))
 
 
-def main():
-    srv = ThreadingHTTPServer((WEB_BIND, WEB_PORT), Handler)
+def make_server(port=None, bind=None):
+    srv = ThreadingHTTPServer((WEB_BIND if bind is None else bind,
+                               WEB_PORT if port is None else port), Handler)
     srv.daemon_threads = True
+    return srv
+
+
+def main():
+    srv = make_server()
     log("HiByLink Web Remote: http://%s:%d%s" %
         (WEB_BIND, WEB_PORT, " (плеер %s)" % DEFAULT_HOST if DEFAULT_HOST else ""))
     try:

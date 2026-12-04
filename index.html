@@ -757,8 +757,8 @@ function formatBadge(m) {
 }
 
 function errText(e) {
-  if (/refused/i.test(e)) return e + " — включите HiByLink в настройках плеера.";
-  if (/timed out|unreachable|no route|getaddrinfo/i.test(e)) return e + " — проверьте адрес и сеть.";
+  if (/refused|timed out|unreachable|no route|getaddrinfo|network is down|host is down/i.test(e))
+    return "Плеер недоступен — включите его и проверьте, что ПК и плеер в одной Wi-Fi сети.";
   return e;
 }
 
