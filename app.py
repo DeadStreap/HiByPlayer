@@ -30,6 +30,99 @@ def data_dir():
     return path
 
 
+def bridge_info_path():
+    return data_dir() / "bridge.json"
+
+
+def write_bridge_info(port):
+    """Рассказать внешним клиентам (Stream Deck), где слушает мост."""
+    path = bridge_info_path()
+    try:
+        data = {"url": "http://127.0.0.1:%d" % port, "port": port, "pid": os.getpid()}
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def clear_bridge_info(port=None):
+    """Убрать файл, если он указывает на этот порт."""
+    path = bridge_info_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if port is not None and data.get("port") != port:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def window_state_path():
+    return data_dir() / "window.json"
+
+
+def load_window_state():
+    """Сохранённые размер/положение окна (нормальные, не развёрнутые)."""
+    try:
+        data = json.loads(window_state_path().read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    bounds = data.get("bounds")
+    try:
+        x, y, w, h = (int(v) for v in bounds)
+    except (TypeError, ValueError):
+        bounds = None
+    else:
+        bounds = ([x, y, w, h] if w >= WindowApi.MIN_WIDTH and h >= WindowApi.MIN_HEIGHT
+                  else None)
+    return {"bounds": bounds, "maximized": bool(data.get("maximized"))}
+
+
+def bounds_to_rect(bounds):
+    """[x, y, w, h] → [left, top, right, bottom] для Win32."""
+    x, y, w, h = bounds
+    return [x, y, x + w, y + h]
+
+
+def bounds_visible(webview, bounds):
+    """Не возвращать окно на отключённый монитор."""
+    x, y, w, h = bounds
+    cx, cy = x + w / 2, y + h / 2
+    try:
+        screens = webview.screens
+    except Exception:
+        return True
+    return any(s.x <= cx < s.x + s.width and s.y <= cy < s.y + s.height
+               for s in screens)
+
+
+def save_window_state(api):
+    """Запомнить геометрию окна перед закрытием в виде [x, y, w, h]."""
+    maximized = api._is_maximized()
+    rect = api._restore_bounds if maximized else api._bounds()
+    if not rect:
+        rect = api._bounds()
+    if not rect:
+        return
+    x, y, right, bottom = rect
+    bounds = [int(x), int(y), int(right - x), int(bottom - y)]
+    path = window_state_path()
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"bounds": bounds,
+                                   "maximized": maximized}),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def setup_environment(smoke=False):
     """Выставить env до импорта server.py: он читает их при загрузке модуля."""
     os.environ["HIBY_STATIC"] = str(resource_dir())
@@ -199,6 +292,21 @@ class WindowApi:
         _win32().GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rect))
         return [rect.left, rect.top, rect.right, rect.bottom]
 
+    def apply_bounds(self, bounds):
+        """Поставить окно ровно по сохранённому прямоугольнику [x, y, w, h].
+
+        create_window(width=) задаёт размер до снятия системной рамки, поэтому
+        окно выходит на несколько пикселей меньше. SetWindowPos по готовому
+        HWND даёт точный размер без накопления расхождения между запусками.
+        """
+        hwnd = self._hwnd()
+        if not hwnd or not bounds:
+            return
+        x, y, w, h = bounds
+        _win32().SetWindowPos(
+            ctypes.c_void_p(hwnd), None, int(x), int(y), int(w), int(h),
+            self.SWP_NOZORDER | self.SWP_NOACTIVATE)
+
     def _is_maximized(self):
         hwnd = self._hwnd()
         if hwnd and _win32().IsZoomed(ctypes.c_void_p(hwnd)):
@@ -260,7 +368,8 @@ class WindowApi:
         if not current:
             return False
         work = self._work_area(hwnd)
-        self._restore_bounds = current
+        if not self._restore_bounds:      # при старте размер уже восстановлен
+            self._restore_bounds = current
         user32.SetWindowPos(handle, None, work[0], work[1],
                             work[2] - work[0], work[3] - work[1],
                             self.SWP_NOZORDER | self.SWP_NOACTIVATE | self.SWP_SHOWWINDOW)
@@ -334,13 +443,36 @@ def open_window(webview, url, debug):
     storage = data_dir() / "webview"
     storage.mkdir(parents=True, exist_ok=True)
     api = WindowApi()
+    saved = load_window_state()
+    bounds = saved.get("bounds")
+    if bounds and not bounds_visible(webview, bounds):
+        bounds = None
+    x, y, width, height = bounds if bounds else (None, None, 1280, 820)
+    maximized = bool(saved.get("maximized"))
     window = webview.create_window(
         APP_NAME, url + ("&" if "?" in url else "?") + "shell=1",
-        width=1280, height=820, min_size=(520, 480),
+        x=x, y=y, width=width, height=height, min_size=(520, 480),
         frameless=True, easy_drag=False, resizable=True,
         background_color=system_background(), js_api=api)
     api._bind(window)
+    if bounds:
+        # Разворачиваем сами после показа: нативная максимизация pywebview,
+        # совмещённая с MaximizedBounds, оставляла окно сдвинутым вправо-вниз.
+        if maximized:
+            api._restore_bounds = bounds_to_rect(bounds)
+        applied = False
+        def apply_saved_bounds():
+            nonlocal applied
+            if applied:
+                return
+            applied = True
+            if maximized:
+                api.toggle_maximize()
+            else:
+                api.apply_bounds(bounds)
+        window.events.shown += apply_saved_bounds
     window.events.loaded += api._set_maximized_bounds
+    window.events.closing += lambda: save_window_state(api)
     webview.start(debug=debug, private_mode=False, storage_path=str(storage))
 
 
@@ -357,8 +489,11 @@ def run(debug=False):
     try:
         if not wait_ready(port):
             raise RuntimeError("мост не ответил на 127.0.0.1:%d" % port)
+        write_bridge_info(port)           # Stream Deck ищет мост по этому файлу
         open_window(webview, "http://127.0.0.1:%d/" % port, debug)
     finally:
+        clear_bridge_info(port)
+        server.QUEUE.flush()              # очередь переживает закрытие окна
         server.PLAYER.close()             # без A_DISCONNECT: музыка на R1 играет
         srv.shutdown()
     return 0

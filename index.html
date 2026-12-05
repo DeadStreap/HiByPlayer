@@ -386,7 +386,6 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
   box-shadow: 0 1px 6px rgba(0,0,0,.2);
 }
 .np-titles { flex: 1; min-width: 0; cursor: pointer; }
-.np-left .favbtn { flex: none; }
 .np-titles b { display: block; font-size: 14px; font-weight: 600;
                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .np-titles span { display: block; font-size: 12px; color: var(--text2);
@@ -469,7 +468,9 @@ input[type="range"]::-moz-range-thumb {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .ov-title[data-clickable="true"] { cursor: pointer; }
-.ov-title[data-clickable="true"]:hover { color: var(--accent); background: var(--hover); }
+.ov-title[data-clickable="true"]:hover {
+  text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px;
+}
 .ov-artist {
   display: block; max-width: 100%; margin: 2px auto 0; padding: 1px 8px;
   border: 0; border-radius: 7px; background: none;
@@ -478,7 +479,9 @@ input[type="range"]::-moz-range-thumb {
 }
 .ov-artist[hidden] { display: none; }
 .ov-artist[data-clickable="true"] { cursor: pointer; }
-.ov-artist[data-clickable="true"]:hover { color: var(--accent); background: var(--hover); }
+.ov-artist[data-clickable="true"]:hover {
+  text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px;
+}
 .ov-scrub { margin-top: 14px; display: flex; align-items: center; gap: 10px; }
 .ov-scrub input { flex: 1; }
 .ov-scrub .times { font-size: 12px; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 4ch; }
@@ -546,7 +549,7 @@ input[type="range"]::-moz-range-thumb {
   .content { padding: 18px 16px 110px; }
 }
 @media (max-width: 860px) {
-  .npbar .prog, .npbar .modebtn { display: none; }
+  .npbar .prog { display: none; }
   .npbar .vol input { width: 84px; }
 }
 @media (max-width: 560px) {
@@ -693,7 +696,6 @@ input[type="range"]::-moz-range-thumb {
       <b id="np-title">Ничего не играет</b>
       <span id="np-artist"></span>
     </div>
-    <button class="iconbtn favbtn" id="np-fav" aria-label="Добавить в избранное" aria-pressed="false"><svg><use href="#i-heart-line"/></svg></button>
     <div class="prog">
       <span class="times" id="t-pos">0:00</span>
       <input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="Позиция">
@@ -701,12 +703,13 @@ input[type="range"]::-moz-range-thumb {
     </div>
   </div>
   <div class="np-center">
+    <button class="iconbtn modebtn" id="btn-mode" aria-label="Режим воспроизведения"><svg><use href="#i-repeat"/></svg></button>
     <button class="iconbtn prevbtn" id="btn-prev" aria-label="Предыдущий трек"><svg><use href="#i-prev"/></svg></button>
     <button class="iconbtn main" id="btn-play" aria-label="Играть"><svg><use href="#i-play"/></svg></button>
     <button class="iconbtn" id="btn-next" aria-label="Следующий трек"><svg><use href="#i-next"/></svg></button>
+    <button class="iconbtn" id="np-fav" aria-label="Добавить в избранное" aria-pressed="false"><svg><use href="#i-heart-line"/></svg></button>
   </div>
   <div class="np-right">
-    <button class="iconbtn modebtn" id="btn-mode" aria-label="Режим воспроизведения"><svg><use href="#i-repeat"/></svg></button>
     <div class="vol">
       <svg aria-hidden="true"><use href="#i-vol"/></svg>
       <input type="range" id="vol" min="0" max="100" value="0" aria-label="Громкость">
@@ -888,7 +891,16 @@ function pumpCovers() {
     const img = coverQueue.shift();
     coverActive++;
     img.onload = () => { img.classList.add("loaded"); done(); };
-    img.onerror = () => { img.remove(); done(); };
+    img.onerror = () => {
+      const fallback = img.dataset.fallback;   // например, обложка альбома → трека
+      if (fallback) {
+        delete img.dataset.fallback;
+        img.src = fallback;
+        return;
+      }
+      img.remove();
+      done();
+    };
     img.src = img.dataset.src;
   }
 }
@@ -962,6 +974,7 @@ function render(s) {
     posBase = s.progress; posAt = performance.now();
   }
   if (s.cover_version !== prev.cover_version || linked !== prev.connected ||
+      s.uuid !== prev.uuid ||
       (m.album || "") !== ((prev.meta || {}).album || "") ||
       (m.title || "") !== ((prev.meta || {}).title || "")) updateCover();
   if (s.play_error && s.play_error !== lastPlayError && lastPlayError !== null) {
@@ -1013,16 +1026,21 @@ function deviceName(d) {
   return maker + " " + model;
 }
 
+let coverGeneration = 0;
 function updateCover() {
-  /* цепочка источников: обложка с плеера → альбом из сети → трек из сети → плитка */
+  /* цепочка источников: обложка с плеера → альбом из сети → трек из сети → плитка.
+     coverGeneration отсекает ответы прошлого трека: медленная картинка «A»
+     не должна перерисовать уже показанную обложку «B». */
+  const token = ++coverGeneration;
   const m = S.meta || {};
   const chain = [];
   if (S.connected && S.cover_version) chain.push("/api/cover?v=" + S.cover_version);
   if (m.album) chain.push(coverApi({ album: m.album, artist: m.artist }));
   if (m.title) chain.push(coverApi({ song: m.title, artist: m.artist }));
-  tryCoverChain(chain, 0);
+  tryCoverChain(chain, 0, token);
 }
-function tryCoverChain(chain, i) {
+function tryCoverChain(chain, i, token) {
+  if (token !== coverGeneration) return;
   if (i >= chain.length) {
     const name = (S.meta && S.meta.title) || "♪";
     for (const id of ["np-cover", "ov-cover"]) {
@@ -1035,6 +1053,7 @@ function tryCoverChain(chain, i) {
   }
   const url = chain[i], probe = new Image();
   probe.onload = () => {
+    if (token !== coverGeneration) return;
     for (const id of ["np-cover", "ov-cover"]) {
       const el = $(id);
       el.style.backgroundImage = "url(" + url + ")";
@@ -1042,7 +1061,9 @@ function tryCoverChain(chain, i) {
     }
     $("ov-bg").style.backgroundImage = "url(" + url + ")";
   };
-  probe.onerror = () => tryCoverChain(chain, i + 1);
+  probe.onerror = () => {
+    if (token === coverGeneration) tryCoverChain(chain, i + 1, token);
+  };
   probe.src = url;
 }
 
@@ -1431,17 +1452,20 @@ function queueRow(item, index, q) {
   main.querySelector(".idx").textContent = index + 1;
   const thumb = main.querySelector(".thumb");
   thumb.textContent = (item.name || "♪").trim().charAt(0).toUpperCase();
-  if (item.album) {
+  const sources = [];
+  if (item.album) sources.push(coverApi({ album: item.album, artist: item.artist }));
+  if (item.name) sources.push(coverApi({ song: item.name, artist: item.artist }));
+  if (sources.length) {
     const img = document.createElement("img");
     img.alt = "";
-    img.dataset.src = coverApi({ album: item.album, artist: item.artist });
+    img.dataset.src = sources[0];
+    if (sources[1]) img.dataset.fallback = sources[1];   // альбом → трек
     thumb.prepend(img);
     applyCover(img);
   }
   main.querySelector(".meta b").textContent = item.name || "(без названия)";
   main.querySelector(".meta span").textContent =
     [item.artist, item.album].filter(Boolean).join(" · ");
-  main.querySelector(".badge").textContent = current ? "сейчас" : "";
   main.onclick = () => queuePlay(index);
   main.oncontextmenu = (e) => showQueueItemMenu(e, item, index);
 
@@ -1477,7 +1501,26 @@ function queueRow(item, index, q) {
   return li;
 }
 
-function renderQueueView() {
+let queueRenderedSig = null;
+let queueScrollPending = false;
+function queueStructureSig(q) {
+  if (!Array.isArray(q.items)) return "";
+  return q.items.map((item) => item.id).join(",") + "|" + q.count;
+}
+function syncQueueCurrent(q) {
+  /* Сменился только играющий трек: обновляем подсветку, не пересоздавая
+     строки — иначе браузер заново тянет все обложки. */
+  Array.from($("rows").children).forEach((li, index) => {
+    const row = li.querySelector(".qrow");
+    if (row) row.classList.toggle("current", !!(q.owner && index === q.pos));
+  });
+}
+function scrollQueueToCurrent(q) {
+  if (!q.owner || q.pos < 0) return;
+  const el = $("rows").children[q.pos];
+  if (el) requestAnimationFrame(() => el.scrollIntoView({ block: "center" }));
+}
+function renderQueueView(opts) {
   const q = queueState();
   $("view-title").textContent = "Очередь";
   $("view-count").textContent = q.count
@@ -1491,7 +1534,14 @@ function renderQueueView() {
     rnd.disabled = !S.connected;
     acts.append(rnd);
   }
-  const playBtn = actBtn("Играть", () => queuePlay(0));
+  if (q.count && !q.owner && q.pos >= 0 && q.pos + 1 < q.count) {
+    // Очередь восстановлена после перезапуска, но R1 уже ушёл дальше:
+    // продолжаем со следующего трека, а не с начала списка.
+    const resume = actBtn("Продолжить", () => queuePlay(q.pos + 1));
+    resume.disabled = !S.connected;
+    acts.append(resume);
+  }
+  const playBtn = actBtn(q.pos >= 0 ? "С начала" : "Играть", () => queuePlay(0));
   playBtn.disabled = !q.count || !S.connected;
   const clearBtn = actBtn("Очистить", queueClear, true);
   clearBtn.disabled = !q.count;
@@ -1499,17 +1549,32 @@ function renderQueueView() {
   $("grid").replaceChildren();
   $("more").hidden = true;
   const rows = $("rows");
-  rows.replaceChildren();
+  const wantScroll = !!(opts && opts.scroll) || queueScrollPending;
   if (!q.count) {
-    rows.append(emptyRow("Очередь пуста. Нажмите правой кнопкой на трек и выберите «Следующим» или «В конец очереди»."));
-    return;
+    rows.replaceChildren(emptyRow("Очередь пуста. Нажмите правой кнопкой на трек и выберите «Следующим» или «В конец очереди»."));
+    queueRenderedSig = null;
+    queueScrollPending = false;
+  } else if (!Array.isArray(q.items)) {
+    rows.replaceChildren(emptyRow("Загружаю очередь…"));
+    queueRenderedSig = null;
+    queueScrollPending = wantScroll;   // прокрутим, когда список догрузится
+  } else {
+    const sig = queueStructureSig(q);
+    const built = rows.childElementCount === q.items.length &&
+      (!rows.firstElementChild || rows.firstElementChild.classList.contains("qitem"));
+    if (sig !== queueRenderedSig || !built) {
+      rows.replaceChildren();
+      q.items.forEach((item, index) => rows.append(queueRow(item, index, q)));
+      queueRenderedSig = sig;
+    } else {
+      syncQueueCurrent(q);
+    }
+    markPlaying();
+    if (wantScroll) {
+      queueScrollPending = false;
+      scrollQueueToCurrent(q);
+    }
   }
-  if (!Array.isArray(q.items)) {
-    rows.append(emptyRow("Загружаю очередь…"));
-    return;
-  }
-  q.items.forEach((item, index) => rows.append(queueRow(item, index, q)));
-  markPlaying();
 }
 $("btn-expand").onclick = openOverlay;
 $("np-cover").onclick = openOverlay;
@@ -1998,7 +2063,7 @@ function renderView(loading) {
   });
 
   $("view-title").textContent = v.title;
-  if (v.view === QUEUE_VIEW) { renderQueueView(); return; }
+  if (v.view === QUEUE_VIEW) { renderQueueView({ scroll: true }); return; }
   if (v.view) { renderCatalogView(v); markPlaying(); return; }
   $("view-count").textContent = v.size == null ? "" :
     v.size + " " + (v.kind === "songs" ? plural(v.size, "трек", "трека", "треков")

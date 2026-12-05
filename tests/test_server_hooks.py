@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -14,7 +15,54 @@ os.environ["HIBY_DISCOVERY"] = "0"
 os.environ["HIBY_CONFIG"] = str(_TMP / "config.json")
 os.environ["HIBY_COVER_CACHE"] = str(_TMP / "covers")
 
+import app  # noqa: E402
 import server  # noqa: E402
+
+
+class BridgeInfoTests(unittest.TestCase):
+    def test_write_and_clear_bridge_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(app, "data_dir", return_value=Path(tmp)):
+                app.write_bridge_info(8123)
+                path = Path(tmp) / "bridge.json"
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(data["port"], 8123)
+                self.assertEqual(data["url"], "http://127.0.0.1:8123")
+                self.assertEqual(data["pid"], os.getpid())
+
+                app.clear_bridge_info(9999)    # чужой порт не трогаем
+                self.assertTrue(path.exists())
+
+                app.clear_bridge_info(8123)
+                self.assertFalse(path.exists())
+
+
+class WindowStateTests(unittest.TestCase):
+    def test_roundtrip_and_bad_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "window.json"
+            with mock.patch.object(app, "window_state_path", return_value=path):
+                path.write_text(json.dumps({"bounds": [10, 20, 900, 700],
+                                            "maximized": True}),
+                                encoding="utf-8")
+                self.assertEqual(app.load_window_state(),
+                                 {"bounds": [10, 20, 900, 700],
+                                  "maximized": True})
+
+                path.write_text('{"bounds": "oops"}', encoding="utf-8")
+                self.assertEqual(app.load_window_state(),
+                                 {"bounds": None, "maximized": False})
+
+                path.write_text("not json", encoding="utf-8")
+                self.assertEqual(app.load_window_state(), {})
+
+    def test_too_small_bounds_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "window.json"
+            with mock.patch.object(app, "window_state_path", return_value=path):
+                path.write_text(json.dumps({"bounds": [0, 0, 100, 100]}),
+                                encoding="utf-8")
+                self.assertIsNone(app.load_window_state()["bounds"])
 
 
 class ConfigTests(unittest.TestCase):
@@ -437,7 +485,34 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(queue.full()["items"][0]["uuid"], "u1")
         self.assertEqual(queue.full()["pos"], 0)
 
-    def test_move_keeps_cursor_on_current_item(self):
+    def test_shuffle_cycle_keeps_played_and_unplayed_tracks(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 7)], "end")
+        queue.play_index(0)                   # u1 играет
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)           # предстоящие: u6..u2
+        queue.play_index(1)                   # сыграли u6
+        queue.play_index(2)                   # сыграли u5, он теперь текущий
+
+        queue.set_shuffle(False)              # вышли из режима 4
+
+        order = [item["uuid"] for item in queue.full()["items"]]
+        self.assertEqual(order[:3], ["u1", "u6", "u5"])   # история не тронута
+        self.assertEqual(sorted(order[3:]), ["u2", "u3", "u4"])  # никто не пропал
+        self.assertEqual(queue.full()["pos"], 2)
+        self.assertEqual(queue.next_item()["uuid"], "u2")
+
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)           # следующий цикл — снова только хвост
+
+        order = [item["uuid"] for item in queue.full()["items"]]
+        self.assertEqual(order[:3], ["u1", "u6", "u5"])
+        self.assertEqual(sorted(order[3:]), ["u2", "u3", "u4"])
+
+
         queue = server.Queue(lead_ms=300)
         queue.add([{"uuid": "u1", "name": "One"},
                    {"uuid": "u2", "name": "Two"},
@@ -453,6 +528,166 @@ class QueueTests(unittest.TestCase):
         self.assertEqual([it["uuid"] for it in snapshot["items"]],
                          ["u1", "u3", "u2"])
         self.assertEqual(queue.prev_item()["uuid"], "u3")   # шаг назад по новому порядку
+
+
+class QueuePersistenceTests(unittest.TestCase):
+    def make_path(self, tmp):
+        return Path(tmp) / "queue.json"
+
+    def test_queue_survives_restart_with_cursor_and_shuffle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i,
+                        "uri": "list-%d" % i} for i in range(1, 6)], "end")
+            queue.play_index(1)
+            queue.note_uuid("u2")
+            with mock.patch.object(server.random, "shuffle",
+                                   lambda items: items.reverse()):
+                self.assertTrue(queue.set_shuffle(True))
+            expected = queue.full()
+            self.assertTrue(queue.flush())
+
+            restored = server.Queue(lead_ms=300, path=path)
+            self.assertTrue(restored.load())
+            actual = restored.full()
+
+            self.assertEqual([it["id"] for it in actual["items"]],
+                             [it["id"] for it in expected["items"]])
+            self.assertEqual([it["uuid"] for it in actual["items"]],
+                             [it["uuid"] for it in expected["items"]])
+            self.assertEqual(actual["pos"], 1)
+            self.assertTrue(actual["owner"])
+            self.assertTrue(actual["shuffle"])
+            self.assertEqual(restored.next_item()["uuid"],
+                             expected["items"][2]["uuid"])
+
+    def test_cleared_queue_stays_empty_after_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u1", "name": "One"}], "end")
+            self.assertTrue(queue.flush())
+            queue.clear()
+            self.assertTrue(queue.flush())
+
+            restored = server.Queue(lead_ms=300, path=path)
+            self.assertFalse(restored.load())
+            self.assertEqual(restored.snapshot()["count"], 0)
+
+    def test_corrupt_queue_file_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            path.write_text("{broken", encoding="utf-8")
+
+            queue = server.Queue(lead_ms=300, path=path)
+            self.assertFalse(queue.load())
+            self.assertEqual(queue.snapshot()["count"], 0)
+
+    def test_queue_without_path_is_memory_only(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u1", "name": "One"}], "end")
+
+        self.assertFalse(queue.flush())
+
+    def test_unstarted_queue_restores_at_minus_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u1", "name": "One"}], "end")
+            queue.flush()
+
+            restored = server.Queue(lead_ms=300, path=path)
+            restored.load()
+
+            self.assertEqual(restored.snapshot()["count"], 1)
+            self.assertEqual(restored.snapshot()["pos"], -1)
+            self.assertFalse(restored.snapshot()["owner"])
+
+    def test_restored_queue_waits_for_its_own_track(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u1", "name": "One"},
+                       {"uuid": "u2", "name": "Two"}], "end")
+            queue.play_index(0)
+            queue.flush()
+
+            restored = server.Queue(lead_ms=300, path=path)
+            restored.load()
+            self.assertTrue(restored.snapshot()["owner"])
+
+            class ForeignPlayer:
+                def snapshot(self):
+                    return {"uuid": "foreign", "play_state": 1,
+                            "progress": 1000, "progress_at": time.time(),
+                            "meta": {"duration": 1200}}
+
+            # Плеер играет чужой трек: очередь не должна перескакивать.
+            self.assertFalse(restored.tick(ForeignPlayer()))
+            restored.note_uuid("foreign")
+            self.assertFalse(restored.snapshot()["owner"])
+
+    def test_restored_queue_continues_after_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u1", "name": "One"},
+                       {"uuid": "u2", "name": "Two"}], "end")
+            queue.play_index(0)
+            queue.flush()
+
+            restored = server.Queue(lead_ms=300, path=path)
+            restored.load()
+            restored.note_uuid("u1")      # R1 всё ещё на треке очереди
+            played = []
+
+            class FakePlayer:
+                def snapshot(self):
+                    return {"uuid": "u1", "play_state": 1,
+                            "progress": 1000, "progress_at": time.time(),
+                            "meta": {"duration": 1200}}
+
+                def play(self, body, from_queue=False):
+                    played.append(body)
+                    return {"ok": True}
+
+            self.assertTrue(restored.tick(FakePlayer()))
+            self.assertEqual(played[0]["uuid"], "u2")
+
+
+class PlayerCoverTests(unittest.TestCase):
+    def test_previous_track_cover_is_not_served(self):
+        player = server.Player(server.Hub())
+        player.cover = b"art"
+        player.cover_uuid = "u1"
+        player.state["uuid"] = "u1"
+
+        self.assertEqual(player.current_cover(), b"art")
+
+        player.state["uuid"] = "u2"
+        self.assertIsNone(player.current_cover())
+
+        player.cover_uuid = "u2"
+        self.assertEqual(player.current_cover(), b"art")
+
+    def test_blank_player_cover_is_not_served(self):
+        player = server.Player(server.Hub())
+        player.cover = b"\xff\xd8\xff" + b"\0" * 4200
+        player.cover_uuid = player.state["uuid"] = "u1"
+
+        self.assertIsNone(player.current_cover())
+
+    def test_track_change_bumps_cover_version(self):
+        player = server.Player(server.Hub())
+        player.state.update(uuid="u1", cover_version=5)
+        player.cover, player.cover_uuid = b"art", "u1"
+
+        player._on_signal(server.A_PLAY_UUID, ["u2"])
+
+        self.assertEqual(player.state["uuid"], "u2")
+        self.assertEqual(player.state["cover_version"], 6)
+        self.assertIsNone(player.current_cover())
 
 
 class RandomQueueTests(unittest.TestCase):
@@ -477,7 +712,8 @@ class CoverStoreTests(unittest.TestCase):
             meta = {"album": "Honest Album", "artist": "Honest Artist",
                     "title": "Honest Song"}
             album_key = store.key_of("Honest Album", "Honest Artist")
-            old, fresh = b"old" * 100, b"\xff\xd8\xff" + b"new" * 100
+            old = b"old" * 100
+            fresh = b"\xff\xd8\xff" + b"new" * 4000
             store._write(album_key, old)
             store.mem[album_key] = old
             (covers / (album_key + ".miss")).touch()
@@ -489,6 +725,29 @@ class CoverStoreTests(unittest.TestCase):
                              fresh)
             self.assertFalse((covers / (album_key + ".miss")).exists())
             self.assertEqual(len(list(covers.glob(album_key + ".*"))), 1)
+
+    def test_blank_player_cover_is_not_cached(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            meta = {"album": "Silent", "artist": "Nobody", "title": "Empty"}
+            blank = b"\xff\xd8\xff" + b"\0" * 4200
+
+            store.save_player_cover(blank, meta)
+
+            self.assertNotIn(store.key_of("Silent", "Nobody"), store.mem)
+            self.assertNotIn(store.key_of("\x02song:Empty", "Nobody"), store.mem)
+            self.assertFalse(list(Path(tmp).glob("*")))
+
+    def test_cached_blank_cover_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            path = Path(tmp) / "blank.jpg"
+            path.write_bytes(b"\xff\xd8\xff" + b"\0" * 4200)
+
+            self.assertIsNone(server.CoverStore._read(path))
+            self.assertTrue(server.is_blank_cover(path.read_bytes()))
+            self.assertFalse(server.is_blank_cover(b"\xff\xd8\xff" + b"x" * 9000))
 
 
 class CatalogTests(unittest.TestCase):
