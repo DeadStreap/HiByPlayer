@@ -252,7 +252,7 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 .row.playing b { color: var(--accent); }
 .row.playing .idx { color: var(--accent); }
 
-/* индикатор играющего трека — три дрожащие полоски */
+/* индикатор играющего трека - три дрожащие полоски */
 .bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; }
 .bars i { width: 3px; background: var(--accent); border-radius: 1.5px; animation: bar 1s ease infinite; }
 .bars i:nth-child(1) { height: 60%; animation-delay: 0s; }
@@ -267,13 +267,16 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 .npbar {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
   height: 66px;
-  display: flex; align-items: center; gap: 14px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center; gap: 14px;
   padding: 0 18px calc(env(safe-area-inset-bottom) * .6);
   background: var(--glass);
   -webkit-backdrop-filter: saturate(1.8) blur(22px);
   backdrop-filter: saturate(1.8) blur(22px);
   border-top: 1px solid var(--hair);
 }
+.np-left { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.np-right { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0; }
 .npbar .line {
   position: absolute; top: -1px; left: 0; height: 2px; width: 0;
   background: var(--accent); transition: width .25s linear; opacity: .9;
@@ -291,9 +294,10 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 .np-titles span { display: block; font-size: 12px; color: var(--text2);
                   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.np-center { display: flex; align-items: center; gap: 6px; }
-.np-center .prog { display: flex; align-items: center; gap: 10px; }
-.np-center .times { font-size: 12px; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 4ch; }
+.np-center { display: flex; align-items: center; justify-content: center; gap: 6px; }
+.prog { display: flex; align-items: center; gap: 10px; }
+.prog .times { font-size: 12px; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 4ch; }
+.np-left .prog { margin-left: auto; }
 .iconbtn {
   width: 38px; height: 38px; border-radius: 50%;
   display: grid; place-items: center; color: var(--text);
@@ -307,8 +311,11 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 .iconbtn:disabled, input[type="range"]:disabled { opacity: .35; cursor: default; }
 .iconbtn:disabled:hover { background: none; transform: none; }
 
-.vol { display: flex; align-items: center; gap: 8px; width: 150px; flex: none; }
+.vol { display: flex; align-items: center; gap: 8px; flex: none; }
 .vol svg { width: 16px; height: 16px; fill: var(--text2); flex: none; }
+.vol input { width: 110px; }
+.vol-pct { min-width: 4ch; font-size: 12px; color: var(--text2); text-align: right;
+           font-variant-numeric: tabular-nums; }
 
 /* ============================ ползунки ============================ */
 input[type="range"] { -webkit-appearance: none; appearance: none; background: transparent; height: 22px; margin: 0; }
@@ -328,7 +335,7 @@ input[type="range"]::-moz-range-thumb {
   width: 13px; height: 13px; border: 0; border-radius: 50%;
   background: #fff; box-shadow: var(--thumb-shadow);
 }
-.np-center .prog input { width: clamp(120px, 22vw, 320px); }
+.np-left .prog input { width: clamp(110px, 16vw, 240px); }
 
 /* ============================ полноэкранный плеер ============================ */
 .overlay {
@@ -340,6 +347,7 @@ input[type="range"]::-moz-range-thumb {
          filter: blur(70px) brightness(.9); opacity: .45; }
 @media (prefers-color-scheme: dark) { .ov-bg { opacity: .3; } }
 .ov-close { position: absolute; top: 16px; left: 16px; z-index: 2; background: var(--hover); }
+.ov-close svg { transform: rotate(180deg); }
 .ov-body { position: relative; width: min(400px, calc(100vw - 48px)); text-align: center; }
 .ov-cover {
   width: 100%; aspect-ratio: 1; border-radius: 18px;
@@ -351,24 +359,37 @@ input[type="range"]::-moz-range-thumb {
 .ov-titles { margin: 26px 0 0; }
 .ov-titles b { display: block; font-size: clamp(20px, 5vw, 25px); font-weight: 700; letter-spacing: -.02em;
                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ov-titles span { display: block; margin-top: 3px; font-size: 16px; color: var(--text2);
-                  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-artist {
+  display: block; max-width: 100%; margin: 3px auto 0; padding: 2px 8px;
+  border: 0; border-radius: 7px; background: none;
+  font: inherit; font-size: 16px; color: var(--text2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ov-artist[hidden] { display: none; }
+.ov-artist[data-clickable="true"] { cursor: pointer; }
+.ov-artist[data-clickable="true"]:hover { color: var(--accent); background: var(--hover); }
 .ov-scrub { margin-top: 22px; display: flex; align-items: center; gap: 10px; }
 .ov-scrub input { flex: 1; }
 .ov-scrub .times { font-size: 12px; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 4ch; }
-.ov-transport { display: flex; align-items: center; justify-content: center; gap: 22px; margin-top: 16px; }
+.ov-transport { display: flex; align-items: center; justify-content: center; gap: 26px; margin-top: 18px; }
 .ov-transport .iconbtn { width: 48px; height: 48px; }
 .ov-transport .iconbtn svg { width: 24px; height: 24px; }
 .ov-transport .iconbtn.main { width: 74px; height: 74px; background: var(--text); color: var(--bg); }
 .ov-transport .iconbtn.main svg { width: 32px; height: 32px; }
-.ov-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 26px; }
-.ov-foot .vol { width: 42%; }
+.ov-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 26px; }
+.ov-foot-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.ov-foot .vol { flex: 1; justify-content: flex-end; min-width: 0; }
+.ov-foot .vol input { flex: 1; width: auto; min-width: 70px; }
 .ov-format { font-size: 12px; font-weight: 700; letter-spacing: .05em; color: var(--text2);
-             font-variant-numeric: tabular-nums; }
+             font-variant-numeric: tabular-nums; white-space: nowrap;
+             overflow: hidden; text-overflow: ellipsis; }
 
 /* ============================ мобильная раскладка ============================ */
 .topbar { display: none; }
 .backdrop { display: none; }
+@media (max-width: 1050px) {
+  .npbar .prog { display: none; }   /* на узком окне перемотка есть в полноэкранном плеере */
+}
 @media (max-width: 920px) {
   .sidebar {
     position: fixed; z-index: 40; top: 0; bottom: 0; left: 0;
@@ -399,7 +420,8 @@ input[type="range"]::-moz-range-thumb {
 @media (max-width: 860px) { .npbar .prog, .npbar .vol, .npbar .modebtn { display: none; } }
 @media (max-width: 560px) {
   .npbar { gap: 10px; padding: 0 12px; }
-  .npbar .prevbtn { display: none; }
+  .np-left { gap: 10px; }
+  .np-right { gap: 6px; }
   .np-cover { width: 42px; height: 42px; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -462,7 +484,7 @@ input[type="range"]::-moz-range-thumb {
         <section class="connect-wrap" id="connect-view">
           <div class="connect">
             <h1>Подключение к плееру</h1>
-            <p class="desc">Включите HiByLink в настройках HiBy-плеера (ПК и плеер — в одной Wi-Fi сети), затем выберите найденное устройство или введите его IP-адрес.</p>
+            <p class="desc">Включите HiByLink в настройках HiBy-плеера (ПК и плеер - в одной Wi-Fi сети), затем выберите найденное устройство или введите его IP-адрес.</p>
             <form id="connect-form">
               <input id="host" placeholder="192.168.1.42" inputmode="url" autocomplete="off"
                      aria-label="IP-адрес плеера">
@@ -502,27 +524,32 @@ input[type="range"]::-moz-range-thumb {
 <!-- нижняя панель -->
 <footer class="npbar" id="npbar">
   <div class="line" id="np-line"></div>
-  <button class="np-cover" id="np-cover" aria-label="Открыть плеер">♪</button>
-  <div class="np-titles" id="np-titles">
-    <b id="np-title">Ничего не играет</b>
-    <span id="np-artist"></span>
-  </div>
-  <div class="np-center">
-    <button class="iconbtn prevbtn" id="btn-prev" aria-label="Предыдущий трек"><svg><use href="#i-prev"/></svg></button>
-    <button class="iconbtn main" id="btn-play" aria-label="Играть"><svg><use href="#i-play"/></svg></button>
-    <button class="iconbtn" id="btn-next" aria-label="Следующий трек"><svg><use href="#i-next"/></svg></button>
+  <div class="np-left">
+    <button class="np-cover" id="np-cover" aria-label="Открыть плеер">♪</button>
+    <div class="np-titles" id="np-titles">
+      <b id="np-title">Ничего не играет</b>
+      <span id="np-artist"></span>
+    </div>
     <div class="prog">
       <span class="times" id="t-pos">0:00</span>
       <input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="Позиция">
       <span class="times" id="t-dur">0:00</span>
     </div>
   </div>
-  <button class="iconbtn modebtn" id="btn-mode" aria-label="Режим воспроизведения"><svg><use href="#i-repeat"/></svg></button>
-  <div class="vol">
-    <svg aria-hidden="true"><use href="#i-vol"/></svg>
-    <input type="range" id="vol" min="0" max="100" value="0" aria-label="Громкость">
+  <div class="np-center">
+    <button class="iconbtn prevbtn" id="btn-prev" aria-label="Предыдущий трек"><svg><use href="#i-prev"/></svg></button>
+    <button class="iconbtn main" id="btn-play" aria-label="Играть"><svg><use href="#i-play"/></svg></button>
+    <button class="iconbtn" id="btn-next" aria-label="Следующий трек"><svg><use href="#i-next"/></svg></button>
   </div>
-  <button class="iconbtn" id="btn-expand" aria-label="Развернуть плеер"><svg><use href="#i-expand"/></svg></button>
+  <div class="np-right">
+    <button class="iconbtn modebtn" id="btn-mode" aria-label="Режим воспроизведения"><svg><use href="#i-repeat"/></svg></button>
+    <div class="vol">
+      <svg aria-hidden="true"><use href="#i-vol"/></svg>
+      <input type="range" id="vol" min="0" max="100" value="0" aria-label="Громкость">
+      <span class="vol-pct" id="vol-pct">-</span>
+    </div>
+    <button class="iconbtn" id="btn-expand" aria-label="Развернуть плеер"><svg><use href="#i-expand"/></svg></button>
+  </div>
 </footer>
 
 <!-- полноэкранный плеер -->
@@ -533,7 +560,7 @@ input[type="range"]::-moz-range-thumb {
     <button class="ov-cover" id="ov-cover" aria-label="Обложка">♪</button>
     <div class="ov-titles">
       <b id="ov-title">Ничего не играет</b>
-      <span id="ov-artist"></span>
+      <button type="button" class="ov-artist" id="ov-artist" hidden></button>
     </div>
     <div class="ov-scrub">
       <span class="times" id="ov-pos">0:00</span>
@@ -541,16 +568,19 @@ input[type="range"]::-moz-range-thumb {
       <span class="times" id="ov-dur">0:00</span>
     </div>
     <div class="ov-transport">
-      <button class="iconbtn" id="ov-mode" aria-label="Режим воспроизведения"><svg><use href="#i-repeat"/></svg></button>
       <button class="iconbtn" id="ov-prev" aria-label="Предыдущий трек"><svg><use href="#i-prev"/></svg></button>
       <button class="iconbtn main" id="ov-play" aria-label="Играть"><svg><use href="#i-play"/></svg></button>
       <button class="iconbtn" id="ov-next" aria-label="Следующий трек"><svg><use href="#i-next"/></svg></button>
     </div>
     <div class="ov-foot">
-      <span class="ov-format" id="ov-format"></span>
+      <div class="ov-foot-left">
+        <button class="iconbtn" id="ov-mode" aria-label="Режим воспроизведения"><svg><use href="#i-repeat"/></svg></button>
+        <span class="ov-format" id="ov-format"></span>
+      </div>
       <div class="vol">
         <svg aria-hidden="true"><use href="#i-vol"/></svg>
         <input type="range" id="ov-vol" min="0" max="100" value="0" aria-label="Громкость">
+        <span class="vol-pct" id="ov-vol-pct">-</span>
       </div>
     </div>
   </div>
@@ -621,6 +651,15 @@ function fmtRate(hz) {
   if (!hz) return "";
   const k = hz / 1000;
   return (Number.isInteger(k) ? k : k.toFixed(1)) + " кГц";
+}
+function volText(value, max) {
+  if (value == null) return "-";
+  return Math.round((+value || 0) / (max || 100) * 100) + "%";
+}
+function setVolLabels(value, max) {
+  const txt = volText(value, max);
+  $("vol-pct").textContent = txt;
+  $("ov-vol-pct").textContent = txt;
 }
 function ext(path) {
   const m = /\.([a-z0-9]+)$/i.exec(path || "");
@@ -693,7 +732,7 @@ function render(s) {
   $("status").className = "status" + (linked ? " on" : s.connecting ? " busy" : "");
   $("status2").className = "st" + (linked ? " on" : s.connecting ? " busy" : "");
   const d = s.device || {};
-  const name = linked ? ([d.manufacturer, d.model].filter(Boolean).join(" ") || s.host)
+  const name = linked ? (deviceName(d) || s.host)
                       : s.connecting ? "Подключение к " + s.host + "…" : "Не подключено";
   $("status-name").textContent = name;
   $("conn-err").textContent = !linked && s.error ? errText(s.error) : "";
@@ -705,9 +744,14 @@ function render(s) {
   const m = s.meta || {};
   const title = m.title || (linked ? "Ничего не играет" : "Не подключено");
   $("np-title").textContent = title;
-  $("np-artist").textContent = [m.artist, m.album].filter(Boolean).join(" — ");
+  $("np-artist").textContent = [m.artist, m.album].filter(Boolean).join(" - ");
   $("ov-title").textContent = title;
-  $("ov-artist").textContent = m.artist || m.album || "";
+  const artist = m.artist || "", subtitle = artist || m.album || "";
+  const artistBtn = $("ov-artist");
+  artistBtn.textContent = subtitle;
+  artistBtn.hidden = !subtitle;
+  artistBtn.dataset.clickable = artist ? "true" : "false";
+  artistBtn.title = artist ? "Перейти к дискографии: " + artist : "";
 
   const playing = s.play_state === 1;
   for (const id of ["btn-play", "ov-play"]) {
@@ -725,7 +769,10 @@ function render(s) {
     const v = $(id);
     v.max = vmax;
     if (s.volume != null && document.activeElement !== v) { v.value = s.volume; setFill(v); }
+    v.setAttribute("aria-valuetext", volText(v.value, vmax));
   }
+  const activeVol = [$("vol"), $("ov-vol")].find(v => v === document.activeElement);
+  setVolLabels(activeVol ? +activeVol.value : s.volume, vmax);
 
   if (s.progress != null && (s.progress !== prev.progress || s.progress_at !== prev.progress_at)) {
     posBase = s.progress; posAt = performance.now();
@@ -757,9 +804,16 @@ function formatBadge(m) {
 }
 
 function errText(e) {
-  if (/refused|timed out|unreachable|no route|getaddrinfo|network is down|host is down/i.test(e))
-    return "Плеер недоступен — включите его и проверьте, что ПК и плеер в одной Wi-Fi сети.";
+  if (/refused|timed out|unreachable|no route|getaddrinfo|network is down|host is down|10060|10061|10064|10065|отверг|время ожидания|недоступ|не установлено/i.test(e))
+    return "Плеер недоступен - включите его и проверьте, что ПК и плеер в одной Wi-Fi сети.";
   return e;
+}
+function deviceName(d) {
+  const maker = (d.manufacturer || "").trim();
+  const model = (d.model || "").trim();
+  if (!maker) return model;
+  if (!model || maker.toLowerCase().includes(model.toLowerCase())) return maker;
+  return maker + " " + model;
 }
 
 function updateCover() {
@@ -852,6 +906,7 @@ function bindVol(id) {
     setFill(v);
     const other = $(id === "vol" ? "ov-vol" : "vol");
     if (document.activeElement !== other) { other.value = v.value; setFill(other); }
+    setVolLabels(+v.value, +v.max || 100);
     clearTimeout(volTimer);
     volTimer = setTimeout(() => control("volume", +v.value), 150);
   });
@@ -860,12 +915,13 @@ bindVol("vol"); bindVol("ov-vol");
 
 document.addEventListener("keydown", (e) => {
   if (/INPUT|TEXTAREA/.test(e.target.tagName)) return;
-  if (e.code === "Space") { e.preventDefault(); control("toggle"); }
-  else if (e.code === "ArrowRight" && (S.meta || {}).duration) control("seek", Math.min(+S.meta.duration, (S.progress || 0) + 10000));
-  else if (e.code === "ArrowLeft" && (S.meta || {}).duration) control("seek", Math.max(0, (S.progress || 0) - 10000));
-  else if (e.code === "ArrowUp") { e.preventDefault(); control("volume", Math.min(S.device.max_volume || 100, (S.volume || 0) + 2)); }
-  else if (e.code === "ArrowDown") { e.preventDefault(); control("volume", Math.max(0, (S.volume || 0) - 2)); }
-  else if (e.code === "Escape") $("overlay").hidden = true;
+  const key = e.code || (e.key === " " ? "Space" : e.key);
+  if (key === "Space") { e.preventDefault(); control("toggle"); }
+  else if (key === "ArrowRight" && (S.meta || {}).duration) control("seek", Math.min(+S.meta.duration, (S.progress || 0) + 10000));
+  else if (key === "ArrowLeft" && (S.meta || {}).duration) control("seek", Math.max(0, (S.progress || 0) - 10000));
+  else if (key === "ArrowUp") { e.preventDefault(); control("volume", Math.min((S.device || {}).max_volume || 100, (S.volume || 0) + 2)); }
+  else if (key === "ArrowDown") { e.preventDefault(); control("volume", Math.max(0, (S.volume || 0) - 2)); }
+  else if (key === "Escape") $("overlay").hidden = true;
 });
 
 /* ---- полноэкранный плеер ---- */
@@ -874,6 +930,12 @@ $("btn-expand").onclick = openOverlay;
 $("np-cover").onclick = openOverlay;
 $("np-titles").onclick = openOverlay;
 $("btn-close").onclick = () => { $("overlay").hidden = true; };
+$("ov-artist").onclick = () => {
+  const artist = (S.meta || {}).artist;
+  if (!artist) return;
+  $("overlay").hidden = true;
+  push("3#0@[03]" + artist + "@[05]", artist);
+};
 $("overlay").addEventListener("click", (e) => { if (e.target === $("overlay")) $("overlay").hidden = true; });
 
 /* ---- подключение ---- */
@@ -900,7 +962,7 @@ async function scan() {
       li.append(b); ul.append(li);
     }
     $("scan-hint").textContent = devices.length ? "" :
-      errors.length ? "Автообнаружение недоступно здесь — введите адрес плеера вручную."
+      errors.length ? "Автообнаружение недоступно здесь - введите адрес плеера вручную."
                     : "Ищем плееры в сети…";
   } catch { /* мост недоступен: EventSource переподключится */ }
 }
@@ -1076,7 +1138,7 @@ function actBtn(label, fn, ghost) {
 function cardCell(v, it) {
   const b = document.createElement("button");
   b.className = "card";
-  /* обложка — только там, где карточка действительно альбом: списки артистов,
+  /* обложка - только там, где карточка действительно альбом: списки артистов,
      жанров и плейлистов остаются с плитками */
   const isAlbumCard = catOf(v.uri) === "05" || /@\[05\]$/.test(v.uri);
   const sub = isFiles(v.uri) ? "" :

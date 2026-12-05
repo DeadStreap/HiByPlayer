@@ -7,4 +7,3 @@ dist/
 config.json
 *.log
 .superpowers/
-.DS_Store

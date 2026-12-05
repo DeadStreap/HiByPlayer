@@ -3,7 +3,6 @@
 import argparse
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -24,12 +23,7 @@ def resource_dir():
 
 def data_dir():
     """Пользовательские данные: конфиг, кэш обложек, лог, хранилище WebView."""
-    if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support"
-    else:
-        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     path = base / "HiByPlayer"
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -103,29 +97,25 @@ def say(text, stream=None):
         return
     try:
         print(text, file=stream, flush=True)
-    except OSError:
+    except Exception:
         pass
 
 
 def show_error(text):
     say(text, sys.stderr)
     try:
-        if sys.platform == "win32":
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(None, text, APP_NAME, 0x10)
-        elif sys.platform == "darwin":
-            script = 'display alert "%s" message %s as critical' % (APP_NAME, json.dumps(text))
-            subprocess.run(["osascript", "-e", script], check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, text, APP_NAME, 0x10)
     except Exception:
         pass
 
 
 def open_window(webview, url, debug):
+    storage = data_dir() / "webview"
+    storage.mkdir(parents=True, exist_ok=True)
     webview.create_window(APP_NAME, url, width=1280, height=820,
                           min_size=(920, 600), background_color="#f5f5f7")
-    webview.start(debug=debug, private_mode=False,
-                  storage_path=str(data_dir() / "webview"))
+    webview.start(debug=debug, private_mode=False, storage_path=str(storage))
 
 
 def run(debug=False):

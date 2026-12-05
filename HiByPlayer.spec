@@ -1,15 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
-import sys
-
+# Сборка только под Windows: один dist\HiByPlayer.exe без консоли.
 datas = [("index.html", "."), ("assets", "assets")]
-hiddenimports = ["server"]
-
-if sys.platform == "darwin":
-    hiddenimports += ["webview.platforms.cocoa"]
-    icon = "assets/icon.icns"
-else:
-    hiddenimports += ["webview.platforms.winforms"]
-    icon = "assets/icon.ico"
+hiddenimports = ["server", "webview.platforms.winforms"]
 
 excludes = [
     "webview.platforms.qt", "webview.platforms.gtk", "webview.platforms.cef",
@@ -31,43 +23,13 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
-if sys.platform == "darwin":
-    exe = EXE(
-        pyz, a.scripts, [],
-        exclude_binaries=True,
-        name="HiByPlayer",
-        debug=False,
-        bootloader_ignore_signals=False,
-        strip=False,
-        upx=False,
-        console=False,
-        icon=icon,
-    )
-    coll = COLLECT(
-        exe, a.binaries, a.datas,
-        strip=False,
-        upx=False,
-        name="HiByPlayer",
-    )
-    app = BUNDLE(
-        coll,
-        name="HiByPlayer.app",
-        icon=icon,
-        bundle_identifier="com.deadstreap.hibyplayer",
-        info_plist={
-            "CFBundleDisplayName": "HiByPlayer",
-            "CFBundleName": "HiByPlayer",
-            "NSHighResolutionCapable": True,
-        },
-    )
-else:
-    exe = EXE(
-        pyz, a.scripts, a.binaries, a.datas, [],
-        name="HiByPlayer",
-        debug=False,
-        bootloader_ignore_signals=False,
-        strip=False,
-        upx=False,
-        console=False,
-        icon=icon,
-    )
+exe = EXE(
+    pyz, a.scripts, a.binaries, a.datas, [],
+    name="HiByPlayer",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    icon="assets/icon.ico",
+)

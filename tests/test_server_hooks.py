@@ -34,6 +34,10 @@ class ConfigTests(unittest.TestCase):
         self.cfg.write_text("{broken", encoding="utf-8")
         self.assertEqual(server._load_config(), {})
 
+    def test_config_with_utf8_bom(self):
+        self.cfg.write_bytes(b'\xef\xbb\xbf{"host": "192.168.1.42"}')
+        self.assertEqual(server._load_config()["host"], "192.168.1.42")
+
 
 class ServerTests(unittest.TestCase):
     def test_make_server_binds_loopback(self):
@@ -105,6 +109,70 @@ class PlayerTests(unittest.TestCase):
 
         self.assertGreaterEqual(player.open_calls, 1)
         self.assertFalse(player.want_connected)
+
+
+class StatusTests(unittest.TestCase):
+    ROW = ["Title", "Artist", "Album", "2021", "Rock", "/music/x.flac", "",
+           123000, 1000, 900, 44100, 9, 16, 2, 0]
+
+    def test_meta_from_all_wire_shapes(self):
+        self.assertEqual(server.meta_from_value([self.ROW])["title"], "Title")
+        self.assertEqual(server.meta_from_value([[self.ROW]])["artist"], "Artist")
+        self.assertEqual(server.meta_from_value(self.ROW)["album"], "Album")
+
+    def test_device_values_cover_both_shapes(self):
+        self.assertEqual(server.dev_value("model", [0, "R1"]), "R1")
+        self.assertEqual(server.dev_value("max_volume", [100]), 100)
+        self.assertIs(server.dev_value("max_volume", [0]), server._MISSING)
+
+    def test_read_status_uses_live_return_values(self):
+        player = server.Player(server.Hub())
+        answers = {
+            server.A_PLAY_STATE: [2],
+            server.A_PLAY_MODE: [4],
+            server.A_PROGRESS: [147678],
+            server.A_VOLUME: [65],
+            server.A_PLAYLIST_NAME: [0, "1#1@[01]"],
+            server.A_PLAY_UUID: [0, "<path>/music/x.flac"],
+            server.A_META_INFO: [0, [self.ROW]],
+        }
+
+        class Link:
+            def call(self, act, wait=3.0, with_sig=False):
+                vals = answers[act]
+                return (vals, "i") if with_sig else vals
+
+        changes = player._read_status(Link())
+
+        self.assertEqual(changes["play_state"], 2)
+        self.assertEqual(changes["play_mode"], 4)
+        self.assertEqual(changes["progress"], 147678)
+        self.assertEqual(changes["volume"], 65)
+        self.assertEqual(changes["playlist"], "1#1@[01]")
+        self.assertEqual(changes["uuid"], "<path>/music/x.flac")
+        self.assertEqual(changes["meta"]["title"], "Title")
+
+    def test_ack_only_returns_do_not_erase_signal_values(self):
+        player = server.Player(server.Hub())
+        player.state["volume"] = 30
+        player.state["progress"] = 5000
+        player.state["play_state"] = 1
+        answers = {a: [0] for a in (
+            server.A_PLAY_STATE, server.A_PLAY_MODE, server.A_PROGRESS,
+            server.A_VOLUME, server.A_PLAYLIST_NAME, server.A_PLAY_UUID,
+            server.A_META_INFO)}
+
+        class Link:
+            def call(self, act, wait=3.0, with_sig=False):
+                vals = answers[act]
+                return (vals, "i") if with_sig else vals
+
+        changes = player._read_status(Link())
+
+        self.assertNotIn("volume", changes)
+        self.assertNotIn("progress", changes)
+        self.assertNotIn("play_state", changes)
+        self.assertNotIn("meta", changes)
 
 
 if __name__ == "__main__":

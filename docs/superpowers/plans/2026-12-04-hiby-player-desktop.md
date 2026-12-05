@@ -1,5 +1,8 @@
 # HiByPlayer Desktop Implementation Plan
 
+> **Ревизия 2026-12-05:** проект переведён на Windows-only. Задачи и проверки для
+> macOS из этого плана больше не актуальны (оставлены как история).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Упаковать существующий веб-пульт HiBy в настольное приложение Windows/macOS, которое само запускает мост, помнит плеер и не трогает дизайн.

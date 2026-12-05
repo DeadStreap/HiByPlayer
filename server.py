@@ -398,13 +398,14 @@ class Link:
             log("<<", m.type, m.id, m.sig, args)
         if m.type == MSG_RETURN and m.id in self.pending:
             _ev, slot = self.pending.pop(m.id)
-            slot.append(args)
+            slot.append((args, m.sig))
             _ev.set()
         elif m.type == MSG_SIGNAL and args and self.on_signal:
             action = args[0]
             self.on_signal(action, args[1:])
 
-    def call(self, action_id, args=(), wait=3.0):
+    def call(self, action_id, args=(), wait=3.0, with_sig=False):
+        """Вызвать действие. with_sig=True → (значения, сигнатура ответа)."""
         sig, body = encode_args([("u", action_id)] + list(args))
         with self.lock:
             mid, seq = self.msg_id, self.stream_seq
@@ -428,7 +429,8 @@ class Link:
             raise TimeoutError("плеер не ответил на " + hex(action_id))
         if not slot:
             raise ConnectionError("соединение закрыто")
-        return slot[0]              # [error_code, выходы...]
+        vals, rsig = slot[0]        # [error_code, выходы...]
+        return (vals, rsig) if with_sig else vals
 
     # --- высокоуровневые операции
     def handshake(self):
@@ -870,12 +872,70 @@ def blank_state():
             "meta": None, "cover_version": 0, "play_error": None}
 
 
+_MISSING = object()
+
+
+def _last_int(vals):
+    for v in reversed(vals):
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+    return _MISSING
+
+
+def _last_text(vals):
+    for v in reversed(vals):
+        if isinstance(v, str) and v:
+            return v
+    return _MISSING
+
+
+def dev_value(key, vals):
+    """Значение из ответа DeviceInformation: строки идут как [0, str],
+    max_volume на R1 — просто [100]."""
+    if not vals or not isinstance(vals[0], int) or vals[0] < 0:
+        return _MISSING
+    if key == "max_volume":
+        for v in reversed(vals):
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                return v
+    elif len(vals) > 1 and isinstance(vals[1], str) and vals[1]:
+        return vals[1]
+    return _MISSING
+
+
+def meta_from_value(v):
+    """Метаданные приходят как [row], [[row]] или готовая строка полей —
+    в зависимости от прошивки и от того, сигнал это или ответ на запрос."""
+    if isinstance(v, dict):
+        return v
+    if not isinstance(v, list) or not v:
+        return None
+    if all(isinstance(x, (str, int, float)) for x in v):
+        return dict(zip(META_FIELDS, v)) if len(v) >= 8 else None
+    first = v[0]
+    if isinstance(first, dict):
+        return first
+    if isinstance(first, list):
+        return meta_from_value(first)
+    return None
+
+
+def _pick_meta(vals):
+    for v in reversed(vals):
+        if isinstance(v, list):
+            meta = meta_from_value(v)
+            if meta:
+                return meta
+    return _MISSING
+
+
 class Player:
     """Сессия с одним плеером: подключение, автопереподключение, кеш обложки."""
 
     def __init__(self, hub, default_host=None, auto_reconnect=True, verbose=False):
         self.hub = hub
         self.lock = threading.RLock()
+        self.status_lock = threading.Lock()
         self.link = None
         self.host = default_host or None
         self.want_connected = bool(default_host)
@@ -938,6 +998,7 @@ class Player:
         host = self.host
         if not host:
             return False
+        sock = link = None
         self._update(connecting=True, error=None)
         name, _, port = host.partition(":")
         try:
@@ -950,6 +1011,17 @@ class Player:
             link.handshake()
         except Exception as e:
             log("подключение к", host, "не удалось:", e)
+            if link is not None:
+                link.on_close = None
+                try:
+                    link.sock.close()
+                except OSError:
+                    pass
+            elif sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
             self._update(connected=False, connecting=False,
                          error="%s: %s" % (host, e))
             return False
@@ -971,30 +1043,94 @@ class Player:
         for key, act in DEV_INFO_ACTIONS:
             try:
                 r = link.call(act)
-                if r and r[0] >= 0 and len(r) > 1:
-                    dev[key] = r[1]
+                val = dev_value(key, r)
+                if val is not _MISSING:
+                    dev[key] = val
             except Exception as e:
                 log("инфо об устройстве", key, "не получено:", e)
         self._update(device=dev)
         try:                                # крупные обложки: 720×720
-            link.call(A_SET_COVER_SIZE, [("q", 720), ("q", 720)], wait=0)
-        except OSError:
-            pass
+            link.call(A_SET_COVER_SIZE, [("q", 720), ("q", 720)], wait=2.0)
+        except Exception as e:
+            log("размер обложки не задан:", e)
         self.request_status(link, cover=True)
+
+    def _read_status(self, link, cover=False):
+        """Собрать состояние из ответов на GET-запросы.
+
+        Прошивка R1 отвечает значением прямо в RETURN, а не только сигналом,
+        поэтому нельзя полагаться на одни сигналы: после подключения они
+        приходят не для всех полей.
+        """
+        changes = {}
+        for key, act in (("play_state", A_PLAY_STATE), ("play_mode", A_PLAY_MODE),
+                         ("progress", A_PROGRESS), ("volume", A_VOLUME),
+                         ("playlist", A_PLAYLIST_NAME), ("uuid", A_PLAY_UUID),
+                         ("meta", A_META_INFO)):
+            try:
+                vals, _sig = link.call(act, wait=2.0, with_sig=True)
+            except TimeoutError as e:
+                log("статус", key, "не получен:", e)
+                continue
+            except (ConnectionError, OSError):
+                break                   # соединение закрыли — молча выходим
+            if key in ("play_state", "play_mode"):
+                v = _last_int(vals)
+                valid = (1, 2, 3) if key == "play_state" else (1, 2, 3, 4)
+                if v is not _MISSING and v in valid:
+                    changes[key] = v
+            elif key in ("progress", "volume"):
+                v = _last_int(vals)
+                if v is _MISSING or v < 0:
+                    continue
+                # [0] — это ack от старых прошивок/mock; не затираем сигнал
+                if v == 0 and self.state.get(key) is not None:
+                    continue
+                changes[key] = v
+            elif key in ("playlist", "uuid"):
+                v = _last_text(vals)
+                if v is not _MISSING:
+                    changes[key] = v
+            elif key == "meta":
+                meta = _pick_meta(vals)
+                if meta is not _MISSING:
+                    changes[key] = meta
+        if cover:
+            try:
+                vals, _sig = link.call(A_COVER, wait=4.0, with_sig=True)
+            except TimeoutError as e:
+                log("обложка не получена:", e)
+            except (ConnectionError, OSError):
+                pass
+            else:
+                data = next((v for v in reversed(vals)
+                             if isinstance(v, (bytes, bytearray)) and v), None)
+                if data:
+                    changes["_cover"] = bytes(data)
+        return changes
 
     def request_status(self, link=None, cover=False):
         link = link or self.link
         if not link:
             return
-        actions = [A_PLAY_STATE, A_PLAY_MODE, A_PROGRESS, A_VOLUME,
-                   A_PLAYLIST_NAME, A_PLAY_UUID, A_META_INFO]
-        if cover:
-            actions.append(A_COVER)
-        try:
-            for a in actions:               # GET возвращает только ack, значение — сигналом
-                link.call(a, wait=0)
-        except OSError as e:
-            log("запрос статуса не удался:", e)
+        with self.status_lock:
+            changes = self._read_status(link, cover)
+            if not changes:
+                return
+            if "progress" in changes:
+                changes["progress_at"] = time.time()
+            art = changes.pop("_cover", None)
+            with self.lock:
+                if self.link is not link:   # за время запроса переподключились
+                    return
+                self.state.update(changes)
+                if art:
+                    self.cover = art
+                    self.state["cover_version"] += 1
+            meta = changes.get("meta")
+            if isinstance(meta, dict):
+                COVERSTORE.learn(meta.get("album"), meta.get("artist"))
+        self.hub.publish(self.snapshot())
 
     def _on_close(self, link):
         with self.lock:
@@ -1008,44 +1144,54 @@ class Player:
     def _on_signal(self, action, vals):
         v = vals[0] if vals else None
         if action == A_PLAY_STATE:
-            self._update(play_state=v)
+            if v in (1, 2, 3):
+                self._update(play_state=v)
         elif action == A_PLAY_MODE:
-            self._update(play_mode=v)
+            if v in (1, 2, 3, 4):
+                self._update(play_mode=v)
         elif action == A_VOLUME:
-            self._update(volume=v)
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                self._update(volume=v)
         elif action == A_PROGRESS:
-            self._update(progress=v, progress_at=time.time())
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                self._update(progress=v, progress_at=time.time())
         elif action == A_PLAYLIST_NAME:
-            self._update(playlist=v)
+            if isinstance(v, str):
+                self._update(playlist=v)
         elif action == A_PLAY_UUID:
-            changed = v != self.state.get("uuid")
-            self._update(uuid=v)
-            if changed and self.link:       # новый трек: обновить теги и обложку
-                for a in (A_META_INFO, A_COVER, A_PROGRESS):
-                    try:
-                        self.link.call(a, wait=0)
-                    except OSError:
-                        pass
-        elif action == A_META_INFO:
-            meta = None
-            if isinstance(v, list) and v and not isinstance(v[0], dict):
-                meta = dict(zip(META_FIELDS, v[0]))
-            elif isinstance(v, list) and v:
-                meta = v[0]
-            self._update(meta=meta)
-            if isinstance(meta, dict):
-                COVERSTORE.learn(meta.get("album"), meta.get("artist"))
-        elif action == A_COVER:
+            if not isinstance(v, str):
+                return
             with self.lock:
-                self.cover = v if isinstance(v, (bytes, bytearray)) and v else None
-                ver = self.state["cover_version"] + 1
-            self._update(cover_version=ver)
+                changed = v != self.state.get("uuid")
+            if changed:
+                self._update(uuid=v)
+                self._request_async(cover=True)   # не блокируем поток приёма
+        elif action == A_META_INFO:
+            meta = _pick_meta(vals)
+            if meta is _MISSING:
+                return
+            self._update(meta=meta)
+            COVERSTORE.learn(meta.get("album"), meta.get("artist"))
+        elif action == A_COVER:
+            data = next((x for x in reversed(vals)
+                         if isinstance(x, (bytes, bytearray)) and x), None)
+            if data:
+                with self.lock:
+                    self.cover = bytes(data)
+                    ver = self.state["cover_version"] + 1
+                self._update(cover_version=ver)
         elif action == A_PLAY_ERROR:
             self._update(play_error=v)
         elif action == A_RESET_DATA:
-            self.request_status(cover=True)
+            self._request_async(cover=True)
         elif self.verbose:
             log("сигнал", hex(action), vals)
+
+    def _request_async(self, cover=False):
+        link = self.link
+        if link:
+            threading.Thread(target=self.request_status, args=(link, cover),
+                             daemon=True).start()
 
     def _worker(self):
         """Одна попытка на старте; переподключение только после успешного сеанса."""
@@ -1104,14 +1250,18 @@ class Player:
             self._update(progress=int(value), progress_at=time.time())
         elif cmd == "mode":
             r = link.call(A_SET_PLAY_MODE, [("y", int(value))])
+            if r[0] >= 0:
+                self._update(play_mode=int(value))
         elif cmd == "refresh":
             self.request_status(link, cover=True)
             return {"ok": True}
         else:
             raise ValueError("неизвестная команда %r" % cmd)
-        # некоторые плееры сами не пушат сигнал после команды — переспросим
-        for a in (A_PLAY_STATE, A_PLAY_MODE, A_VOLUME):
-            link.call(a, wait=0)
+        if cmd in ("play", "pause", "stop") and r[0] >= 0:
+            self._update(play_state={"play": 1, "pause": 2, "stop": 3}[cmd])
+        if cmd in ("next", "prev"):
+            # трек сменится не мгновенно: обновим состояние чуть позже
+            threading.Timer(0.6, self.request_status, args=(link, True)).start()
         return {"ok": r[0] >= 0, "code": r[0]}
 
     def play(self, body):
@@ -1142,7 +1292,7 @@ def _config_path():
 
 def _load_config():
     try:
-        data = json.loads(_config_path().read_text(encoding="utf-8"))
+        data = json.loads(_config_path().read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -1192,8 +1342,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        for k, v in (extra or {}).items():
+        headers = {"Cache-Control": "no-store"}
+        headers.update(extra or {})
+        for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
         try:
