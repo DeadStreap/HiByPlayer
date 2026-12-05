@@ -1,6 +1,7 @@
 """Настольная оболочка HiByPlayer: мост server.py + окно pywebview."""
 
 import argparse
+import ctypes
 import json
 import os
 import sys
@@ -110,11 +111,236 @@ def show_error(text):
         pass
 
 
+def system_background():
+    """Фон окна до загрузки страницы: совпадает с тёмной/светлой темой Windows."""
+    try:
+        import winreg
+        path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            light, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        return "#f5f5f7" if light else "#0d0d0f"
+    except (OSError, ImportError):
+        return "#0d0d0f"
+
+
+class _Rect(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _Point(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("rcMonitor", _Rect),
+                ("rcWork", _Rect), ("dwFlags", ctypes.c_uint)]
+
+
+_USER32 = None
+
+
+def _win32():
+    """user32 с явными типами: без них ctypes падает на float/IntPtr."""
+    global _USER32
+    if _USER32 is not None:
+        return _USER32
+    user32 = ctypes.windll.user32
+    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.SetWindowPos.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    user32.SetWindowPos.restype = ctypes.c_bool
+    user32.GetCursorPos.argtypes = [ctypes.c_void_p]
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = ctypes.c_short
+    user32.IsZoomed.argtypes = [ctypes.c_void_p]
+    user32.IsZoomed.restype = ctypes.c_bool
+    user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    user32.MonitorFromWindow.restype = ctypes.c_void_p
+    user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    _USER32 = user32
+    return user32
+
+
+class WindowApi:
+    """Кнопки, края и перетаскивание frameless-окна через Win32."""
+
+    MIN_WIDTH = 520
+    MIN_HEIGHT = 480
+    SWP_NOZORDER = 0x0004
+    SWP_NOACTIVATE = 0x0010
+    SWP_SHOWWINDOW = 0x0040
+
+    def __init__(self):
+        self._window = None
+        self._maximized = False
+        self._restore_bounds = None
+        self._dragging = threading.Lock()
+
+    def _bind(self, window):
+        self._window = window
+
+    def _native(self):
+        return getattr(self._window, "native", None) if self._window else None
+
+    def _hwnd(self):
+        native = self._native()
+        return native.Handle.ToInt64() if native is not None else None
+
+    def _bounds(self):
+        """Прямоугольник окна в физических пикселях: [left, top, right, bottom]."""
+        hwnd = self._hwnd()
+        if not hwnd:
+            return None
+        rect = _Rect()
+        _win32().GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rect))
+        return [rect.left, rect.top, rect.right, rect.bottom]
+
+    def _is_maximized(self):
+        hwnd = self._hwnd()
+        if hwnd and _win32().IsZoomed(ctypes.c_void_p(hwnd)):
+            return True
+        return self._maximized
+
+    def _set_maximized_bounds(self):
+        """Ограничить нативную максимизацию (Win+Up, меню задач) рабочей областью."""
+        native = self._native()
+        if native is None:
+            return
+        try:
+            from webview.platforms.winforms import WinForms
+            native.MaximizedBounds = WinForms.Screen.FromControl(native).WorkingArea
+        except Exception:
+            pass
+
+    def _min_size(self):
+        native = self._native()
+        size = getattr(native, "MinimumSize", None) if native is not None else None
+        try:
+            if size is not None and int(size.Width) > 1 and int(size.Height) > 1:
+                return int(size.Width), int(size.Height)
+        except Exception:
+            pass
+        return self.MIN_WIDTH, self.MIN_HEIGHT
+
+    def _work_area(self, hwnd):
+        user32 = _win32()
+        monitor = user32.MonitorFromWindow(ctypes.c_void_p(hwnd), 2)
+        info = _MonitorInfo()
+        info.cbSize = ctypes.sizeof(_MonitorInfo)
+        user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info))
+        r = info.rcWork
+        return [r.left, r.top, r.right, r.bottom]
+
+    def minimize(self):
+        if self._window:
+            self._window.minimize()
+
+    def toggle_maximize(self):
+        hwnd = self._hwnd()
+        if not hwnd:
+            return False
+        user32 = _win32()
+        handle = ctypes.c_void_p(hwnd)
+        if self._is_maximized():
+            if user32.IsZoomed(handle):
+                user32.ShowWindow(handle, 9)  # SW_RESTORE
+            bounds = self._restore_bounds
+            if bounds:
+                user32.SetWindowPos(handle, None, bounds[0], bounds[1],
+                                    bounds[2] - bounds[0], bounds[3] - bounds[1],
+                                    self.SWP_NOZORDER | self.SWP_NOACTIVATE)
+            self._restore_bounds = None
+            self._maximized = False
+            return False
+        current = self._bounds()
+        if not current:
+            return False
+        work = self._work_area(hwnd)
+        self._restore_bounds = current
+        user32.SetWindowPos(handle, None, work[0], work[1],
+                            work[2] - work[0], work[3] - work[1],
+                            self.SWP_NOZORDER | self.SWP_NOACTIVATE | self.SWP_SHOWWINDOW)
+        user32.SetForegroundWindow(handle)
+        self._maximized = True
+        return True
+
+    def begin_drag(self, mode):
+        """Начать перетаскивание/ресайз: цикл опрашивает курсор и двигает окно."""
+        if not self._window or self._is_maximized():
+            return False
+        if not self._dragging.acquire(blocking=False):
+            return False
+        threading.Thread(target=self._drag_loop, args=(str(mode),), daemon=True).start()
+        return True
+
+    def _drag_loop(self, mode):
+        try:
+            user32 = _win32()
+            start = _Point()
+            user32.GetCursorPos(ctypes.byref(start))
+            bounds = self._bounds()
+            if not bounds:
+                return
+            x0, y0, right, bottom = bounds
+            w0, h0 = right - x0, bottom - y0
+            min_w, min_h = self._min_size()
+            hwnd = self._hwnd()
+            moved = False
+            while user32.GetAsyncKeyState(0x01) & 0x8000:  # VK_LBUTTON ещё зажата
+                point = _Point()
+                user32.GetCursorPos(ctypes.byref(point))
+                dx, dy = point.x - start.x, point.y - start.y
+                if not moved and abs(dx) + abs(dy) < 2:
+                    time.sleep(0.01)
+                    continue
+                moved = True
+                x, y, w, h = x0, y0, w0, h0
+                if mode == "move":
+                    x, y = x0 + dx, y0 + dy
+                else:
+                    if "left" in mode:
+                        x, w = x0 + dx, w0 - dx
+                    if "right" in mode:
+                        w = w0 + dx
+                    if "top" in mode:
+                        y, h = y0 + dy, h0 - dy
+                    if "bottom" in mode:
+                        h = h0 + dy
+                    if w < min_w:
+                        if "left" in mode:
+                            x = x0 + w0 - min_w
+                        w = min_w
+                    if h < min_h:
+                        if "top" in mode:
+                            y = y0 + h0 - min_h
+                        h = min_h
+                user32.SetWindowPos(
+                    ctypes.c_void_p(hwnd), None, int(x), int(y), int(w), int(h),
+                    self.SWP_NOZORDER | self.SWP_NOACTIVATE)
+                time.sleep(0.014)
+        finally:
+            self._dragging.release()
+
+    def close(self):
+        if self._window:
+            self._window.destroy()
+
+
 def open_window(webview, url, debug):
     storage = data_dir() / "webview"
     storage.mkdir(parents=True, exist_ok=True)
-    webview.create_window(APP_NAME, url, width=1280, height=820,
-                          min_size=(920, 600), background_color="#f5f5f7")
+    api = WindowApi()
+    window = webview.create_window(
+        APP_NAME, url + ("&" if "?" in url else "?") + "shell=1",
+        width=1280, height=820, min_size=(520, 480),
+        frameless=True, easy_drag=False, resizable=True,
+        background_color=system_background(), js_api=api)
+    api._bind(window)
+    window.events.loaded += api._set_maximized_bounds
     webview.start(debug=debug, private_mode=False, storage_path=str(storage))
 
 

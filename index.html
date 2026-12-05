@@ -23,6 +23,7 @@
   --thumb-shadow: 0 1px 4px rgba(0,0,0,.25);
   --card-shadow: 0 2px 10px rgba(0,0,0,.06), 0 10px 34px rgba(0,0,0,.05);
   --radius: 12px;
+  --chrome: 0px;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
@@ -42,6 +43,7 @@
     color-scheme: dark;
   }
 }
+html.shell { --chrome: 36px; }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
 body {
@@ -52,19 +54,73 @@ body {
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
   user-select: none;
+  overflow: hidden;
+  overscroll-behavior: none;
 }
+body.overlay-open .content, body.overlay-open .sidebar { overflow: hidden; }
+
+/* тонкий скроллбар во всех прокручиваемых областях */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: rgba(127,127,127,.34);
+  border: 2px solid transparent; border-radius: 999px;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: rgba(127,127,127,.55); background-clip: content-box; }
+::-webkit-scrollbar-corner { background: transparent; }
 input, button { font: inherit; color: inherit; }
 button { cursor: pointer; background: none; border: 0; padding: 0; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
 [hidden] { display: none !important; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
+/* ============================ заголовок окна ============================ */
+.titlebar {
+  display: none; position: fixed; top: 0; left: 0; right: 0; z-index: 90;
+  height: var(--chrome); align-items: stretch;
+  background: var(--glass);
+  -webkit-backdrop-filter: saturate(1.8) blur(22px);
+  backdrop-filter: saturate(1.8) blur(22px);
+  border-bottom: 1px solid var(--hair);
+}
+html.shell .titlebar { display: flex; }
+.tb-drag { flex: 1; min-width: 0; display: flex; align-items: center; padding-left: 14px; }
+.tb-name {
+  font-size: 12px; font-weight: 600; letter-spacing: .02em;
+  color: var(--text2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.tb-controls { display: flex; align-items: stretch; flex: none; }
+.tb-btn {
+  width: 46px; height: 100%; border-radius: 0;
+  display: grid; place-items: center; color: var(--text2);
+  transition: background .12s, color .12s;
+}
+.tb-btn svg { width: 10px; height: 10px; fill: currentColor; }
+.tb-btn:hover { background: var(--hover); color: var(--text); }
+.tb-btn.close:hover { background: #e81123; color: #fff; }
+html.maximized #win-max { color: var(--text); }
+html.maximized .resize-grip { pointer-events: none; }
+
+/* невидимые края для изменения размера frameless-окна */
+.resize-grip { display: none; }
+html.shell .resize-grip { display: block; position: fixed; z-index: 95; }
+html.shell .rg-top { top: 0; left: 10px; right: 10px; height: 5px; cursor: n-resize; }
+html.shell .rg-bottom { bottom: 0; left: 10px; right: 10px; height: 5px; cursor: s-resize; }
+html.shell .rg-left { left: 0; top: 10px; bottom: 10px; width: 5px; cursor: w-resize; }
+html.shell .rg-right { right: 0; top: 10px; bottom: 10px; width: 5px; cursor: e-resize; }
+html.shell .rg-topleft { top: 0; left: 0; width: 10px; height: 10px; cursor: nw-resize; }
+html.shell .rg-topright { top: 0; right: 0; width: 10px; height: 10px; cursor: ne-resize; }
+html.shell .rg-bottomleft { bottom: 0; left: 0; width: 10px; height: 10px; cursor: sw-resize; }
+html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cursor: se-resize; }
+
 /* ============================ каркас ============================ */
-.app { display: flex; min-height: 100vh; }
+.app { display: flex; height: 100vh; height: 100dvh; overflow: hidden; padding-top: var(--chrome); }
 
 /* ---- боковая панель ---- */
 .sidebar {
-  width: 236px; flex: none;
+  width: 236px; flex: none; height: 100%; overflow-y: auto;
   display: flex; flex-direction: column;
   padding: 18px 14px calc(14px + env(safe-area-inset-bottom));
   border-right: 1px solid var(--hair);
@@ -122,7 +178,13 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 .side-foot { margin-top: auto; padding: 12px 12px 0; font-size: 12px; color: var(--text2); }
 
 /* ---- контент ---- */
-.content { flex: 1; min-width: 0; padding: 26px 34px 120px; }
+.main-col { min-height: 0; }
+.content {
+  flex: 1; min-width: 0; min-height: 0;
+  margin-right: 8px;                 /* скроллбар не перекрывает край окна */
+  padding: 26px 34px 120px;
+  overflow-y: auto; overscroll-behavior: contain;
+}
 .content-inner { max-width: 1160px; margin: 0 auto; }
 
 /* ============================ подключение ============================ */
@@ -339,18 +401,24 @@ input[type="range"]::-moz-range-thumb {
 
 /* ============================ полноэкранный плеер ============================ */
 .overlay {
-  position: fixed; inset: 0; z-index: 60;
+  position: fixed; inset: var(--chrome) 0 0 0; z-index: 60;
   display: flex; align-items: center; justify-content: center;
+  padding: 20px 24px;
   background: var(--bg);
+  overflow: hidden; overscroll-behavior: contain;
 }
 .ov-bg { position: absolute; inset: -60px; background-size: cover; background-position: center;
          filter: blur(70px) brightness(.9); opacity: .45; }
 @media (prefers-color-scheme: dark) { .ov-bg { opacity: .3; } }
 .ov-close { position: absolute; top: 16px; left: 16px; z-index: 2; background: var(--hover); }
 .ov-close svg { transform: rotate(180deg); }
-.ov-body { position: relative; width: min(400px, calc(100vw - 48px)); text-align: center; }
+.ov-body {
+  position: relative; width: min(400px, 100%); text-align: center;
+  --cover: min(400px, calc(100vw - 72px),
+               max(120px, calc(100vh - var(--chrome) - 336px)));
+}
 .ov-cover {
-  width: 100%; aspect-ratio: 1; border-radius: 18px;
+  width: var(--cover); height: var(--cover); margin: 0 auto; border-radius: 18px;
   display: grid; place-items: center; overflow: hidden;
   background-size: cover; background-position: center;
   color: rgba(255,255,255,.9); font-size: 56px; font-weight: 700;
@@ -384,6 +452,22 @@ input[type="range"]::-moz-range-thumb {
              font-variant-numeric: tabular-nums; white-space: nowrap;
              overflow: hidden; text-overflow: ellipsis; }
 
+/* низкое окно: плеер сжимается, а не обрезается */
+@media (max-height: 640px) {
+  .overlay { padding: 12px 20px; }
+  .ov-body { --cover: min(400px, calc(100vw - 64px),
+                 max(120px, calc(100vh - var(--chrome) - 260px))); }
+  .ov-titles { margin-top: 14px; }
+  .ov-titles b { font-size: clamp(18px, 4.5vw, 22px); }
+  .ov-artist { font-size: 14px; }
+  .ov-scrub { margin-top: 12px; }
+  .ov-transport { margin-top: 10px; gap: 20px; }
+  .ov-transport .iconbtn { width: 42px; height: 42px; }
+  .ov-transport .iconbtn.main { width: 58px; height: 58px; }
+  .ov-transport .iconbtn.main svg { width: 26px; height: 26px; }
+  .ov-foot { margin-top: 14px; }
+}
+
 /* ============================ мобильная раскладка ============================ */
 .topbar { display: none; }
 .backdrop { display: none; }
@@ -392,12 +476,13 @@ input[type="range"]::-moz-range-thumb {
 }
 @media (max-width: 920px) {
   .sidebar {
-    position: fixed; z-index: 40; top: 0; bottom: 0; left: 0;
+    position: fixed; z-index: 40; top: var(--chrome); bottom: 0; left: 0; height: auto;
     transform: translateX(-105%); transition: transform .25s ease;
     box-shadow: 0 0 40px rgba(0,0,0,.25);
   }
   .sidebar.open { transform: none; }
-  .backdrop.show { display: block; position: fixed; inset: 0; z-index: 35; background: rgba(0,0,0,.35); }
+  .backdrop.show { display: block; position: fixed; inset: var(--chrome) 0 0 0;
+                   z-index: 35; background: rgba(0,0,0,.35); }
   .topbar {
     display: flex; align-items: center; gap: 12px;
     position: sticky; top: 0; z-index: 20;
@@ -453,7 +538,35 @@ input[type="range"]::-moz-range-thumb {
   <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.2 5 12 10.8 17.8 5a1 1 0 1 1 1.4 1.4L13.4 12l5.8 5.8a1 1 0 1 1-1.4 1.4L12 13.4l-5.8 5.8a1 1 0 1 1-1.4-1.4L10.6 12 4.8 6.2A1 1 0 0 1 6.2 5z"/></symbol>
   <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9.3 18.7a1 1 0 0 1 0-1.4L14.6 12 9.3 6.7a1 1 0 1 1 1.4-1.4l6 6a1 1 0 0 1 0 1.4l-6 6a1 1 0 0 1-1.4 0z"/></symbol>
   <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h4a1 1 0 1 1 0 2H5v3a1 1 0 0 1-1 1zm16 0a1 1 0 0 1-1-1V5h-3a1 1 0 1 1 0-2h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1zM4 15a1 1 0 0 1 1 1v3h3a1 1 0 1 1 0 2H4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1zm16 0a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 1 1 0-2h3v-3a1 1 0 0 1 1-1z"/></symbol>
+  <symbol id="i-win-min" viewBox="0 0 10 10"><path d="M2 4.5h6v1H2z"/></symbol>
+  <symbol id="i-win-max" viewBox="0 0 10 10"><path d="M2 2h6v6H2V2zm1 1v4h4V3H3z"/></symbol>
+  <symbol id="i-win-restore" viewBox="0 0 10 10"><path d="M3 3V1.5h5.5V7H7v1.5H1.5V3H3zm1 0h3v3H4V3zM2.5 4v4H6V7H3.5V4h-1z"/></symbol>
+  <symbol id="i-win-close" viewBox="0 0 10 10"><path d="M2.1 1.4 5 4.3l2.9-2.9.7.7L5.7 5l2.9 2.9-.7.7L5 5.7 2.1 8.6l-.7-.7L4.3 5 1.4 2.1l.7-.7z"/></symbol>
 </svg>
+
+<script>
+  if (location.search.indexOf("shell=1") !== -1)
+    document.documentElement.classList.add("shell");
+</script>
+
+<header class="titlebar" id="titlebar">
+  <div class="tb-drag" id="tb-drag">
+    <span class="tb-name">HiByPlayer</span>
+  </div>
+  <div class="tb-controls">
+    <button class="tb-btn" type="button" id="win-min" aria-label="Свернуть" title="Свернуть"><svg><use href="#i-win-min"/></svg></button>
+    <button class="tb-btn" type="button" id="win-max" aria-label="Развернуть" title="Развернуть"><svg><use href="#i-win-max"/></svg></button>
+    <button class="tb-btn close" type="button" id="win-close" aria-label="Закрыть" title="Закрыть"><svg><use href="#i-win-close"/></svg></button>
+  </div>
+</header>
+<div class="resize-grip rg-top" data-edge="top"></div>
+<div class="resize-grip rg-bottom" data-edge="bottom"></div>
+<div class="resize-grip rg-left" data-edge="left"></div>
+<div class="resize-grip rg-right" data-edge="right"></div>
+<div class="resize-grip rg-topleft" data-edge="topleft"></div>
+<div class="resize-grip rg-topright" data-edge="topright"></div>
+<div class="resize-grip rg-bottomleft" data-edge="bottomleft"></div>
+<div class="resize-grip rg-bottomright" data-edge="bottomright"></div>
 
 <div class="app">
   <aside class="sidebar" id="sidebar">
@@ -921,22 +1034,61 @@ document.addEventListener("keydown", (e) => {
   else if (key === "ArrowLeft" && (S.meta || {}).duration) control("seek", Math.max(0, (S.progress || 0) - 10000));
   else if (key === "ArrowUp") { e.preventDefault(); control("volume", Math.min((S.device || {}).max_volume || 100, (S.volume || 0) + 2)); }
   else if (key === "ArrowDown") { e.preventDefault(); control("volume", Math.max(0, (S.volume || 0) - 2)); }
-  else if (key === "Escape") $("overlay").hidden = true;
+  else if (key === "Escape") setOverlay(false);
 });
 
+/* ---- окно приложения ---- */
+function shellApi() { return window.pywebview && window.pywebview.api; }
+function shellCall(name, ...args) {
+  const api = shellApi();
+  if (!api || typeof api[name] !== "function") return Promise.resolve();
+  try { return Promise.resolve(api[name](...args)).catch(() => {}); }
+  catch { return Promise.resolve(); }
+}
+function setShellMaximized(v) {
+  document.documentElement.classList.toggle("maximized", !!v);
+  $("win-max").setAttribute("aria-label", v ? "Восстановить" : "Развернуть");
+  $("win-max").title = v ? "Восстановить" : "Развернуть";
+  const use = $("win-max").querySelector("use");
+  if (use) use.setAttribute("href", v ? "#i-win-restore" : "#i-win-max");
+}
+function toggleShellMax() {
+  shellCall("toggle_maximize").then((v) => {
+    if (typeof v === "boolean") setShellMaximized(v);
+  });
+}
+function startShellDrag(e, mode) {
+  if (e.button !== 0) return;
+  if (mode === "move" && document.documentElement.classList.contains("maximized")) return;
+  e.preventDefault();
+  shellCall("begin_drag", mode);
+}
+$("win-min").onclick = () => shellCall("minimize");
+$("win-max").onclick = toggleShellMax;
+$("win-close").onclick = () => shellCall("close");
+$("tb-drag").addEventListener("mousedown", (e) => startShellDrag(e, "move"));
+$("tb-drag").addEventListener("dblclick", toggleShellMax);
+for (const grip of document.querySelectorAll(".resize-grip")) {
+  grip.addEventListener("mousedown", (e) => startShellDrag(e, grip.dataset.edge));
+}
+
 /* ---- полноэкранный плеер ---- */
-function openOverlay() { $("overlay").hidden = false; }
+function setOverlay(open) {
+  $("overlay").hidden = !open;
+  document.body.classList.toggle("overlay-open", open);
+}
+function openOverlay() { setOverlay(true); }
 $("btn-expand").onclick = openOverlay;
 $("np-cover").onclick = openOverlay;
 $("np-titles").onclick = openOverlay;
-$("btn-close").onclick = () => { $("overlay").hidden = true; };
+$("btn-close").onclick = () => setOverlay(false);
 $("ov-artist").onclick = () => {
   const artist = (S.meta || {}).artist;
   if (!artist) return;
-  $("overlay").hidden = true;
+  setOverlay(false);
   push("3#0@[03]" + artist + "@[05]", artist);
 };
-$("overlay").addEventListener("click", (e) => { if (e.target === $("overlay")) $("overlay").hidden = true; });
+$("overlay").addEventListener("click", (e) => { if (e.target === $("overlay")) setOverlay(false); });
 
 /* ---- подключение ---- */
 $("connect-form").addEventListener("submit", (e) => {
