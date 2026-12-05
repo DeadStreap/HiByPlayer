@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import queue
+import random
 import re
 import socket
 import struct
@@ -138,6 +139,11 @@ URI_ALBUMS = "1#0@[05]"
 URI_FILES_ROOT = "2#0@[06]\\"
 URI_FAVOURITES = "1#1@[08]"
 URI_RECENT = "1#1@[09]"
+
+# Насколько раньше конца трека просить плеер включить следующий. Сигналы
+# прогресса приходят примерно раз в 800 мс; запас компенсирует задержку
+# команды. Подбирается на живом R1 переменной HIBY_QUEUE_LEAD_MS.
+QUEUE_LEAD_MS = max(100, min(2000, int(os.environ.get("HIBY_QUEUE_LEAD_MS", "300"))))
 
 LOOSE_ALBUM = "(синглы и loose-файлы)"
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\ufeff]")
@@ -360,6 +366,34 @@ def uri_search(query, kind):
 
 def is_list_of_lists(uri):
     return len(uri) > 2 and uri[2] == "0"
+
+
+def queue_items_from_uri(uri):
+    """Прочитать весь список треков с плеера и превратить его в элементы очереди."""
+    uri = str(uri or "").strip()
+    if not uri:
+        raise ValueError("нужен uri")
+    if is_list_of_lists(uri):
+        raise ValueError("это список списков, а не треки")
+    link = PLAYER.require()
+    size = max(int(link.list_size(uri) or 0), 0)
+    items = []
+    for start in range(0, size, 30):
+        page = link.list_page(uri, start, min(start + 29, size - 1))
+        for item in page:
+            if item.get("uuid"):
+                items.append({"uri": uri, "uuid": item["uuid"],
+                              "name": item.get("name") or "",
+                              "artist": item.get("artist") or "",
+                              "duration": item.get("duration") or 0})
+    return items
+
+
+def random_queue_items(uri=None):
+    """Весь список (по умолчанию вся медиатека) в случайном порядке."""
+    items = queue_items_from_uri(uri or URI_ALL_SONGS)
+    random.shuffle(items)
+    return items
 
 
 def log(*a):
@@ -806,6 +840,7 @@ class CoverStore:
         self.mem = {}                     # key → bytes | None (включая промахи)
         self.inflight = {}                # key → Event (дедупликация параллельных)
         self.hints = {}                   # альбом → артист (из метаданных играющих)
+        self.honest = set()               # ключи, для которых уже пришла обложка с плеера
         self.dir_index = None             # ленивый индекс HIBY_LOCAL_MUSIC_DIR
         self.gap_lock = threading.Lock()
         self._last_http = 0.0
@@ -849,6 +884,38 @@ class CoverStore:
             with self.lock:
                 self.hints.setdefault(" ".join(sorted(_norm_tokens(album))), artist)
 
+    def save_player_cover(self, data, meta):
+        """Обложка играющего трека от плеера — самый честный источник.
+
+        Кладём её в кеш поверх прежней (в том числе найденной во внешнем
+        каталоге), чтобы постепенно вся медиатека получила настоящие обложки.
+        Ключи — альбом и отдельно трек: списки и карточки ищут по-разному.
+        """
+        if not COVERS_ON or not data or len(data) < 64:
+            return
+        if not isinstance(meta, dict):
+            return
+        album = clean_text(meta.get("album"))
+        artist = clean_text(meta.get("artist"))
+        title = clean_text(meta.get("title"))
+        keys = []
+        if album:
+            keys.append(self.key_of(album, artist))
+            if artist:
+                self.learn(album, artist)   # заодно уточняем поиск по альбому
+        if title:
+            keys.append(self.key_of("\x02song:" + title, artist))
+        if not keys:
+            return
+        with self.lock:
+            if all(self.mem.get(key) == data for key in keys):
+                return                    # эта обложка уже в кеше
+            for key in keys:
+                self.honest.add(key)
+                self.mem[key] = data
+        for key in keys:
+            self._write(key, data)
+
     # --- ключи и кеш
     @staticmethod
     def key_of(album, artist):
@@ -890,7 +957,10 @@ class CoverStore:
             ev.set()
             return None
         with self.lock:
-            self.mem[key] = data
+            if key in self.honest:       # пока искали, пришла обложка с плеера
+                data = self.mem.get(key)
+            else:
+                self.mem[key] = data
             ev = self.inflight.pop(key)
         self._write(key, data)            # None → файл .miss: каталог не нашёл такой альбом
         ev.set()
@@ -923,7 +993,12 @@ class CoverStore:
                 tmp = COVERS_DIR / (key + ".part")
                 tmp.write_bytes(data)
                 tmp.replace(COVERS_DIR / (key + ext))
+                for other in (".jpg", ".png", ".webp", ".miss"):
+                    if other != ext:  # старый формат/промах больше не актуален
+                        (COVERS_DIR / (key + other)).unlink(missing_ok=True)
             else:
+                for ext in (".jpg", ".png", ".webp"):
+                    (COVERS_DIR / (key + ext)).unlink(missing_ok=True)
                 (COVERS_DIR / (key + ".miss")).touch()
         except OSError as e:
             log("кеш обложек не записан:", e)
@@ -1154,6 +1229,326 @@ def _pick_meta(vals):
     return _MISSING
 
 
+def _int_or_zero(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+class Queue:
+    """Очередь живёт только в мосте.
+
+    R1 не знает про список: мост хранит треки у себя и перед концом текущего
+    трека отправляет плееру обычный play_uuid на следующий. Поэтому очередь
+    работает с любыми источниками и не оставляет следов на устройстве.
+    """
+
+    def __init__(self, lead_ms=QUEUE_LEAD_MS):
+        self.lock = threading.RLock()
+        self.items = []
+        self.pos = -1                # индекс текущего трека очереди, -1 — ещё не начинали
+        self.owner = False           # очередь управляет переходами
+        self.seq = 0
+        self.version = 0             # меняется при любом изменении списка/курсора
+        self.pending = None          # (uuid, время) — ждём, пока плеер переключится
+        self.played_at = 0.0         # когда очередь сама включала трек
+        self.lead_ms = lead_ms
+        self.shuffle = False         # «вперемешку» реализуется самой очередью
+        self.saved_order = None      # ids в исходном порядке — чтобы вернуть его
+
+    def _touch(self):
+        self.version += 1
+
+    def snapshot(self):
+        """Компактное состояние для общего /api/state: без списка треков."""
+        with self.lock:
+            return {"pos": self.pos, "owner": self.owner,
+                    "count": len(self.items), "version": self.version,
+                    "shuffle": self.shuffle}
+
+    def full(self):
+        """Полное состояние для страницы очереди и ответов /api/queue."""
+        with self.lock:
+            return {"items": [dict(item) for item in self.items],
+                    "pos": self.pos, "owner": self.owner,
+                    "count": len(self.items), "version": self.version,
+                    "shuffle": self.shuffle}
+
+    def _normalise(self, item):
+        if not isinstance(item, dict):
+            return None
+        uuid = str(item.get("uuid") or item.get("track") or "").strip()
+        if not uuid:                  # у CUE-трека uuid — это id внутри файла
+            return None
+        self.seq += 1
+        entry = {
+            "id": self.seq,
+            "name": clean_text(item.get("name")) or "Без названия",
+            "artist": clean_text(item.get("artist")),
+            "album": clean_text(item.get("album")),
+            "uri": str(item.get("uri") or "").strip(),
+            "uuid": uuid,
+            "duration": _int_or_zero(item.get("duration")),
+        }
+        track = str(item.get("track") or "").strip()
+        if track:                     # вложенный трек CUE/ISO
+            entry["track"] = track
+            entry["file"] = str(item.get("file") or "").strip()
+            entry["dir"] = str(item.get("dir") or "").strip()
+        return entry
+
+    def add(self, items, position="end"):
+        with self.lock:
+            clean = [self._normalise(item) for item in (items or [])]
+            clean = [item for item in clean if item]
+            if not clean:
+                return 0
+            if position == "next":
+                at = self.pos + 1 if self.pos >= 0 else 0
+                self.items[at:at] = clean
+                if not self.owner:   # «следующим» забирает ближайший переход
+                    self.owner = True
+            else:
+                self.items.extend(clean)
+            self._touch()
+        return len(clean)
+
+    def play_index(self, index):
+        with self.lock:
+            if not (0 <= index < len(self.items)):
+                return None
+            self.pos = index
+            self.owner = True
+            item = dict(self.items[index])
+            self.pending = (item["uuid"], time.time() + 8)
+            self._touch()
+            return item
+
+    def next_item(self):
+        with self.lock:
+            if not self.owner:
+                return None
+            if not self.items:
+                self.owner = False
+                self._touch()
+                return None
+            newpos = self.pos + 1 if self.pos >= 0 else 0
+            if newpos >= len(self.items):   # очередь кончилась — дальше играет R1
+                self.owner = False
+                self._touch()
+                return None
+            self.pos = newpos
+            item = dict(self.items[newpos])
+            self.pending = (item["uuid"], time.time() + 8)
+            self._touch()
+            return item
+
+    def prev_item(self):
+        with self.lock:
+            if not self.owner or not self.items:
+                return None
+            if self.pos == 0:              # ушли до очереди; next снова начнёт с первого
+                self.pos = -1
+                self._touch()
+                return None
+            if self.pos < 0:
+                return None
+            self.pos -= 1
+            item = dict(self.items[self.pos])
+            self.pending = (item["uuid"], time.time() + 8)
+            self._touch()
+            return item
+
+    def remove(self, item_id):
+        try:
+            item_id = int(item_id)
+        except (TypeError, ValueError):
+            return False
+        with self.lock:
+            for index, item in enumerate(self.items):
+                if item["id"] != item_id:
+                    continue
+                del self.items[index]
+                if index < self.pos:
+                    self.pos -= 1
+                elif index == self.pos:
+                    self.pos = index - 1   # next пойдёт на следующий за удалённым
+                if not self.items:
+                    self.pos = -1
+                    self.owner = False
+                    self.pending = None
+                self._touch()
+                return True
+            return False
+
+    def move(self, item_id, to):
+        try:
+            item_id, to = int(item_id), int(to)
+        except (TypeError, ValueError):
+            return False
+        with self.lock:
+            index = next((i for i, item in enumerate(self.items)
+                          if item["id"] == item_id), None)
+            if index is None or not self.items:
+                return False
+            to = max(0, min(to, len(self.items) - 1))
+            if index == to:
+                return False
+            current = (self.items[self.pos]["id"]
+                       if 0 <= self.pos < len(self.items) else None)
+            self.items.insert(to, self.items.pop(index))
+            if current is not None:
+                self.pos = next(i for i, item in enumerate(self.items)
+                                if item["id"] == current)
+            self._touch()
+            return True
+
+    def clear(self):
+        with self.lock:
+            self.items = []
+            self.pos = -1
+            self.owner = False
+            self.pending = None
+            self._touch()
+
+    def deactivate(self):
+        """Пользователь запустил что-то своё — очередь больше не перехватывает."""
+        with self.lock:
+            if not self.owner:
+                return False
+            self.owner = False
+            self.pending = None
+            self._touch()
+            return True
+
+    def set_shuffle(self, on, keep_first=False):
+        """Перемешать предстоящие треки, не трогая текущий и уже сыгранные.
+
+        Случайный порядок хранится в самой очереди: тогда следующий трек,
+        который показывает интерфейс, — это ровно тот, что включит мост.
+        keep_first оставляет ближайший трек на месте (важно для «Следующим»).
+        Выключение возвращает исходный порядок.
+        """
+        on = bool(on)
+        with self.lock:
+            if on == self.shuffle:
+                return False
+            start = self.pos + 1 if self.pos >= 0 else 0
+            if on:
+                self.saved_order = [item["id"] for item in self.items]
+                if keep_first and start < len(self.items):
+                    start += 1
+                tail = self.items[start:]
+                random.shuffle(tail)
+                self.items[start:] = tail
+                self.shuffle = True
+            else:
+                if self.saved_order:
+                    rank = {item_id: i
+                            for i, item_id in enumerate(self.saved_order)}
+                    current = (self.items[self.pos]["id"]
+                               if 0 <= self.pos < len(self.items) else None)
+                    self.items.sort(key=lambda item: rank.get(item["id"],
+                                                              len(rank)))
+                    if current is not None:   # текущий остаётся текущим
+                        self.pos = next(i for i, item in enumerate(self.items)
+                                        if item["id"] == current)
+                    self.saved_order = None
+                self.shuffle = False
+            self._touch()
+            return True
+
+    def note_uuid(self, uuid):
+        """Плеер подтвердил трек.
+
+        Свой переход очереди просто снимает ожидание. Если же трек сменил
+        сам плеер (кнопкой), очередь подстраивает курсор, а на чужой трек
+        реагирует отключением — чтобы не переигрывать уже сыгранное.
+        """
+        with self.lock:
+            if self.pending:
+                if uuid == self.pending[0]:
+                    self.pending = None
+                return
+            if not self.owner or not uuid:
+                return
+            index = next((i for i, item in enumerate(self.items)
+                          if item["uuid"] == uuid), None)
+            if index is None:
+                self.owner = False
+                self._touch()
+                return
+            if index != self.pos:
+                self.pos = index
+                self._touch()
+
+    def play_item(self, player, item):
+        body = {key: item.get(key) for key in
+                ("uri", "uuid", "dir", "file", "track") if item.get(key)}
+        try:
+            result = player.play(body, from_queue=True)
+        except Exception as e:
+            log("очередь: трек не запустился:", e)
+            result = None
+        ok = bool(result and result.get("ok"))
+        if ok:
+            with self.lock:
+                self.played_at = time.time()
+        else:
+            with self.lock:
+                self.owner = False
+                self.pending = None
+                self._touch()
+        return ok
+
+    def tick(self, player):
+        """Вызывается из фонового потока: пора ли включить следующий трек."""
+        with self.lock:
+            if not self.owner or not self.items:
+                return False
+            pos = self.pos
+            pending = self.pending
+        snap = player.snapshot()
+        if pending:
+            if snap.get("uuid") == pending[0]:
+                with self.lock:
+                    if self.pending and self.pending[0] == pending[0]:
+                        self.pending = None
+                return False
+            if time.time() < pending[1]:
+                return False
+            with self.lock:
+                if self.pending and self.pending[0] == pending[0]:
+                    self.pending = None
+        if snap.get("play_state") != 1:
+            return False
+        with self.lock:
+            if not self.owner or self.pos != pos:
+                return False
+            played_at = self.played_at
+        progress_at = snap.get("progress_at")
+        if played_at and (not progress_at or progress_at <= played_at):
+            return False               # прогресс ещё от прошлого трека
+        meta = snap.get("meta") or {}
+        duration = _int_or_zero(meta.get("duration"))
+        progress = snap.get("progress")
+        if duration <= 0 or not isinstance(progress, int):
+            return False
+        elapsed = max(0.0, time.time() - progress_at)
+        remaining = duration - (progress + elapsed * 1000)
+        if remaining > self.lead_ms:
+            return False
+        with self.lock:                # состояние могло измениться, пока считали
+            if not self.owner or self.pos != pos:
+                return False
+        item = self.next_item()
+        if item:
+            self.play_item(player, item)
+        return True
+
+
 class Player:
     """Сессия с одним плеером: подключение, автопереподключение, кеш обложки."""
 
@@ -1175,7 +1570,11 @@ class Player:
         with self.lock:
             s = dict(self.state)
         s["host"] = self.host
+        s["queue"] = QUEUE.snapshot()
         return s
+
+    def publish(self):
+        self.hub.publish(self.snapshot())
 
     def _update(self, **kw):
         with self.lock:
@@ -1358,6 +1757,12 @@ class Player:
             meta = changes.get("meta")
             if isinstance(meta, dict):
                 COVERSTORE.learn(meta.get("album"), meta.get("artist"))
+            if art:
+                with self.lock:
+                    state_meta = dict(self.state.get("meta") or {})
+                COVERSTORE.save_player_cover(art, state_meta)
+            if "uuid" in changes:
+                QUEUE.note_uuid(changes["uuid"])
         self.hub.publish(self.snapshot())
 
     def _on_close(self, link):
@@ -1389,6 +1794,7 @@ class Player:
         elif action == A_PLAY_UUID:
             if not isinstance(v, str):
                 return
+            QUEUE.note_uuid(v)
             with self.lock:
                 changed = v != self.state.get("uuid")
             if changed:
@@ -1407,7 +1813,12 @@ class Player:
                 with self.lock:
                     self.cover = bytes(data)
                     ver = self.state["cover_version"] + 1
+                    meta = dict(self.state.get("meta") or {})
                 self._update(cover_version=ver)
+                # Прошивка присылает обложку сигналом, а не в RETURN: к этому
+                # моменту метаданные уже текущего трека, так что кладём её в
+                # кеш сразу — иначе честная обложка с плеера не сохранится.
+                COVERSTORE.save_player_cover(self.cover, meta)
         elif action == A_PLAY_ERROR:
             self._update(play_error=v)
         elif action == A_RESET_DATA:
@@ -1456,6 +1867,33 @@ class Player:
             raise RuntimeError("нет подключения к плееру")
         return link
 
+    def set_device_mode(self, value):
+        """Сменить режим на плеере, обновив локальное состояние."""
+        link = self.link
+        if not link:
+            return False
+        value = int(value)
+        try:
+            r = link.call(A_SET_PLAY_MODE, [("y", value)])
+        except (ConnectionError, OSError):
+            return False
+        if r[0] >= 0:
+            self._update(play_mode=value)
+            return True
+        return False
+
+    def release_queue_shuffle(self):
+        """Очередь отпустила переходы — вернуть плееру «вперемешку».
+
+        Пока очередь играет вперемешку, R1 держится в режиме «подряд»:
+        иначе он сам выбирает следующий трек и следующий в интерфейсе
+        не совпадает с тем, что реально заиграет.
+        """
+        if QUEUE.owner or not QUEUE.shuffle:
+            return
+        QUEUE.set_shuffle(False)
+        self.set_device_mode(4)
+
     def control(self, cmd, value=None):
         link = self.require()
         if cmd == "toggle":
@@ -1467,8 +1905,22 @@ class Player:
         elif cmd == "stop":
             r = link.call(A_SET_PLAY_STATE, [("y", 3)])
         elif cmd == "next":
+            item = QUEUE.next_item()
+            if item:
+                if self.play_item(item):
+                    return {"ok": True, "code": 0, "queue": True}
+                return {"ok": False, "code": -1, "queue": True}
+            self.publish()             # очередь могла только что закончиться
+            self.release_queue_shuffle()
             r = link.call(A_NEXT)
         elif cmd == "prev":
+            item = QUEUE.prev_item()
+            if item:
+                if self.play_item(item):
+                    return {"ok": True, "code": 0, "queue": True}
+                return {"ok": False, "code": -1, "queue": True}
+            self.publish()
+            self.release_queue_shuffle()
             r = link.call(A_PREV)
         elif cmd == "volume":
             r = link.call(A_SET_VOLUME, [("y", int(value))])
@@ -1477,9 +1929,18 @@ class Player:
             r = link.call(A_SET_PROGRESS, [("u", int(value))])
             self._update(progress=int(value), progress_at=time.time())
         elif cmd == "mode":
-            r = link.call(A_SET_PLAY_MODE, [("y", int(value))])
+            value = int(value)
+            if value == 4 and QUEUE.owner:
+                # «Вперемешку» делает сама очередь: она уже перемешала список,
+                # а R1 в режиме «подряд» играет ровно показанный трек.
+                QUEUE.set_shuffle(True)
+                self.set_device_mode(1)
+                return {"ok": True, "code": 0, "queue": True}
+            if value != 4:
+                QUEUE.set_shuffle(False)
+            r = link.call(A_SET_PLAY_MODE, [("y", value)])
             if r[0] >= 0:
-                self._update(play_mode=int(value))
+                self._update(play_mode=value)
         elif cmd == "refresh":
             self.request_status(link, cover=True)
             return {"ok": True}
@@ -1492,7 +1953,16 @@ class Player:
             threading.Timer(0.6, self.request_status, args=(link, True)).start()
         return {"ok": r[0] >= 0, "code": r[0]}
 
-    def play(self, body):
+    def play_item(self, item):
+        """Включить конкретный трек очереди и разослать состояние."""
+        ok = QUEUE.play_item(self, item)
+        self.publish()
+        return ok
+
+    def play(self, body, from_queue=False):
+        if not from_queue and QUEUE.deactivate():
+            self.publish()
+            self.release_queue_shuffle()
         link = self.require()
         if body.get("track"):
             r = link.play_track_uuid(uri_folder(body["dir"]), body["file"], body["track"])
@@ -1601,10 +2071,33 @@ COVERS_DIR = Path(os.environ.get("HIBY_COVER_CACHE") or str(STATIC / "cover_cach
 LOCAL_MUSIC_DIR = os.environ.get("HIBY_LOCAL_MUSIC_DIR", "").strip() or None
 
 HUB = Hub()
+QUEUE = Queue(lead_ms=QUEUE_LEAD_MS)
 PLAYER = Player(HUB, default_host=DEFAULT_HOST or None,
                 auto_reconnect=AUTO_RECONNECT, verbose=VERBOSE)
 DISCO = Discovery(enabled=DISCOVERY_ON)
 COVERSTORE = CoverStore()
+
+
+def _queue_worker():
+    """Небольшой запас до конца трека: заранее включаем следующий из очереди."""
+    while True:
+        time.sleep(0.15)
+        try:
+            if QUEUE.owner and PLAYER.link:
+                if (PLAYER.state.get("play_mode") == 4
+                        and not QUEUE.shuffle):
+                    # очередь включилась при активном «вперемешку»: первый
+                    # трек оставляем как есть, остальные перемешиваем сами
+                    QUEUE.set_shuffle(True, keep_first=True)
+                    PLAYER.set_device_mode(1)
+                if QUEUE.tick(PLAYER):
+                    PLAYER.publish()
+                PLAYER.release_queue_shuffle()   # очередь могла только что кончиться
+        except Exception as e:
+            log("очередь:", e)
+
+
+threading.Thread(target=_queue_worker, daemon=True).start()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1665,6 +2158,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/tracks": self._tracks,
             "/api/catalog": self._catalog,
             "/api/favorites": self._favorites,
+            "/api/queue": lambda q: self._send(200, {"queue": QUEUE.full()}),
         })
 
     def _static(self, name):
@@ -1698,8 +2192,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         ctype = ("image/png" if data[:4] == b"\x89PNG"
                  else "image/webp" if data[:4] == b"RIFF" else "image/jpeg")
-        self._send(200, data, ctype, {"Cache-Control": "public, max-age=31536000, immutable",
-                                      "ETag": etag})
+        # no-cache + ETag: обложку могла заменить живая с плеера, поэтому
+        # браузер должен перепроверять её, а не держать год как immutable.
+        self._send(200, data, ctype, {"Cache-Control": "no-cache", "ETag": etag})
 
     def _events(self, q):
         self.send_response(200)
@@ -1768,6 +2263,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/control": self._control,
             "/api/play": self._play,
             "/api/favorite": self._favorite,
+            "/api/queue": self._queue,
         })
 
     def _connect(self, q):
@@ -1789,6 +2285,39 @@ class Handler(BaseHTTPRequestHandler):
         if b.get("value") is None:
             raise ValueError("нужен value")
         self._send(200, PLAYER.set_favourite(b.get("uuid"), bool(b["value"])))
+
+    def _queue(self, q):
+        b = self._json_body()
+        action = str(b.get("action") or "add")
+        added = 0
+        if action == "add":
+            added = QUEUE.add(b.get("items") or [], str(b.get("position") or "end"))
+        elif action == "add_list":
+            added = QUEUE.add(queue_items_from_uri(b.get("uri")),
+                              str(b.get("position") or "end"))
+        elif action == "add_random":
+            added = QUEUE.add(random_queue_items(b.get("uri")),
+                              str(b.get("position") or "end"))
+        elif action == "play":
+            item = QUEUE.play_index(int(b.get("index") or 0))
+            if PLAYER.snapshot().get("play_mode") == 4:
+                QUEUE.set_shuffle(True)   # текущий уже выбран, дальше — вперемешку
+                PLAYER.set_device_mode(1)
+            if item:
+                added = 1 if PLAYER.play_item(item) else 0
+        elif action == "remove":
+            QUEUE.remove(b.get("id"))
+        elif action == "move":
+            QUEUE.move(b.get("id"), b.get("to"))
+        elif action == "clear":
+            QUEUE.clear()
+        elif action == "deactivate":
+            QUEUE.deactivate()
+        else:
+            raise ValueError("неизвестное действие очереди %r" % action)
+        PLAYER.release_queue_shuffle()
+        PLAYER.publish()
+        self._send(200, {"ok": True, "added": added, "queue": QUEUE.full()})
 
 
 def make_server(port=None, bind=None):

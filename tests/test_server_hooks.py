@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -222,6 +223,272 @@ class FavouriteTests(unittest.TestCase):
 
         self.assertTrue(r["ok"])
         self.assertEqual(calls[0], ("remove", server.URI_FAVOURITES, ["u1"]))
+
+
+class QueueTests(unittest.TestCase):
+    def make_queue(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([
+            {"uuid": "u1", "name": "One", "uri": "list-a"},
+            {"uuid": "u2", "name": "Two", "uri": "list-b"},
+        ], "end")
+        return queue
+
+    def test_add_next_inserts_after_current_and_arms_queue(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+        queue.add([{"uuid": "ux", "name": "Next"}], "next")
+
+        snapshot = queue.full()
+
+        self.assertEqual([item["uuid"] for item in snapshot["items"]],
+                         ["u1", "ux", "u2"])
+        self.assertTrue(snapshot["owner"])
+
+    def test_next_releases_queue_after_last_item(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+
+        self.assertEqual(queue.next_item()["uuid"], "u2")
+        self.assertIsNone(queue.next_item())
+        self.assertFalse(queue.snapshot()["owner"])
+
+    def test_prev_at_first_keeps_queue_armed(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+
+        self.assertIsNone(queue.prev_item())
+        self.assertEqual(queue.snapshot()["pos"], -1)
+        self.assertTrue(queue.snapshot()["owner"])
+        self.assertEqual(queue.next_item()["uuid"], "u1")
+
+    def test_remove_current_moves_cursor_to_predecessor(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([
+            {"uuid": "u1", "name": "One"},
+            {"uuid": "u2", "name": "Two"},
+            {"uuid": "u3", "name": "Three"},
+        ], "end")
+        queue.play_index(1)
+        queue.add([{"uuid": "u4", "name": "Four"}], "next")
+
+        current = queue.full()["items"][1]
+        queue.remove(current["id"])
+
+        self.assertEqual(queue.snapshot()["pos"], 0)
+        self.assertEqual(queue.next_item()["uuid"], "u4")
+
+    def test_tick_starts_next_queue_track_before_end(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([
+            {"uuid": "u1", "name": "One", "uri": "a"},
+            {"uuid": "u2", "name": "Two", "uri": "b"},
+        ], "end")
+        queue.play_index(0)
+        queue.note_uuid("u1")
+        played = []
+
+        class FakePlayer:
+            def snapshot(self):
+                return {"uuid": "u1", "play_state": 1, "progress": 1000,
+                        "progress_at": time.time(), "meta": {"duration": 1200}}
+
+            def play(self, body, from_queue=False):
+                played.append((body, from_queue))
+                return {"ok": True}
+
+        self.assertTrue(queue.tick(FakePlayer()))
+        self.assertEqual(played[0][0]["uuid"], "u2")
+        self.assertTrue(played[0][1])
+
+    def test_snapshot_is_compact_and_version_grows(self):
+        queue = self.make_queue()
+        before = queue.snapshot()
+
+        queue.play_index(0)
+        after = queue.snapshot()
+
+        self.assertEqual(before["count"], 2)
+        self.assertNotIn("items", before)      # /api/state не таскает весь список
+        self.assertGreater(after["version"], before["version"])
+        self.assertEqual(len(queue.full()["items"]), 2)
+
+    def test_cue_track_is_accepted_without_uuid(self):
+        queue = server.Queue(lead_ms=300)
+        added = queue.add([{"track": "tr-3", "dir": "D:\\Music",
+                            "file": "album.cue", "name": "Track 3"}], "end")
+
+        item = queue.full()["items"][0]
+        self.assertEqual(added, 1)
+        self.assertEqual(item["uuid"], "tr-3")
+        self.assertEqual(item["track"], "tr-3")
+        self.assertEqual(item["file"], "album.cue")
+
+    def test_manual_track_change_syncs_queue_cursor(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+        queue.note_uuid("u1")          # свой трек подтверждён
+        queue.note_uuid("u2")          # плеер сам перешёл вперёд
+
+        self.assertEqual(queue.snapshot()["pos"], 1)
+        self.assertTrue(queue.snapshot()["owner"])
+
+    def test_track_outside_queue_disables_owner(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+        queue.note_uuid("u1")
+        queue.note_uuid("from-another-list")
+
+        self.assertFalse(queue.snapshot()["owner"])
+
+    def test_stale_uuid_while_pending_is_ignored(self):
+        queue = self.make_queue()
+        queue.play_index(0)            # ждём u1
+        queue.next_item()              # ждём u2, курсор уже на 1
+        queue.note_uuid("u1")          # запоздавшее событие старого трека
+
+        self.assertEqual(queue.snapshot()["pos"], 1)
+        self.assertTrue(queue.snapshot()["owner"])
+
+    def test_tick_waits_for_fresh_progress_after_transition(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u1", "name": "One"},
+                   {"uuid": "u2", "name": "Two"}], "end")
+        queue.play_index(0)
+        queue.note_uuid("u1")
+
+        class FakePlayer:
+            def play(self, body, from_queue=False):
+                return {"ok": True}
+
+        queue.play_item(FakePlayer(), queue.next_item())
+        stale = time.time() - 10
+
+        class StalePlayer:
+            def snapshot(self):
+                return {"uuid": "u2", "play_state": 1, "progress": 1000,
+                        "progress_at": stale, "meta": {"duration": 1200}}
+
+        self.assertFalse(queue.tick(StalePlayer()))    # снимает pending
+        self.assertFalse(queue.tick(StalePlayer()))    # прогресс ещё старый
+        self.assertEqual(queue.snapshot()["pos"], 1)
+
+    def test_next_after_dormant_queue_fires_at_foreign_track_end(self):
+        queue = self.make_queue()
+        queue.play_index(1)            # очередь играла u2
+        queue.deactivate()             # пользователь включил сторонний трек
+        queue.add([{"uuid": "ux", "name": "Next", "uri": "x"}], "next")
+        played = []
+
+        class FakePlayer:
+            def snapshot(self):
+                return {"uuid": "foreign", "play_state": 1, "progress": 1000,
+                        "progress_at": time.time(), "meta": {"duration": 1200}}
+
+            def play(self, body, from_queue=False):
+                played.append(body)
+                return {"ok": True}
+
+        self.assertTrue(queue.tick(FakePlayer()))
+        self.assertEqual(played[0]["uuid"], "ux")
+
+    def test_shuffle_reorders_upcoming_and_restores_original(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 8)], "end")
+        queue.play_index(1)            # u2 играет
+        before = [item["uuid"] for item in queue.full()["items"]]
+
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            self.assertTrue(queue.set_shuffle(True))
+        after = [item["uuid"] for item in queue.full()["items"]]
+
+        self.assertEqual(after[:2], before[:2])      # история и текущий на месте
+        self.assertEqual(after[2:], list(reversed(before[2:])))
+        self.assertTrue(queue.full()["shuffle"])
+
+        self.assertTrue(queue.set_shuffle(False))
+        self.assertEqual([item["uuid"] for item in queue.full()["items"]], before)
+        self.assertFalse(queue.full()["shuffle"])
+
+    def test_shuffle_keeps_nearest_track_for_next(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 6)], "end")
+        queue.play_index(0)
+        queue.add([{"uuid": "ux", "name": "Next"}], "next")
+
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True, keep_first=True)
+
+        order = [item["uuid"] for item in queue.full()["items"]]
+        self.assertEqual(order[:2], ["u1", "ux"])   # «следующим» остаётся первым
+        self.assertEqual(sorted(order[2:]), ["u2", "u3", "u4", "u5"])
+
+    def test_shuffle_does_not_move_current_or_repeat(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            self.assertTrue(queue.set_shuffle(True))
+            self.assertFalse(queue.set_shuffle(True))   # уже включено
+        self.assertEqual(queue.full()["items"][0]["uuid"], "u1")
+        self.assertEqual(queue.full()["pos"], 0)
+
+    def test_move_keeps_cursor_on_current_item(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u1", "name": "One"},
+                   {"uuid": "u2", "name": "Two"},
+                   {"uuid": "u3", "name": "Three"}], "end")
+        queue.play_index(1)            # играет u2
+
+        current = queue.full()["items"][1]
+        queue.move(current["id"], 2)   # перетащили текущий в конец
+
+        snapshot = queue.full()
+        self.assertEqual(snapshot["pos"], 2)
+        self.assertEqual(snapshot["items"][2]["uuid"], "u2")
+        self.assertEqual([it["uuid"] for it in snapshot["items"]],
+                         ["u1", "u3", "u2"])
+        self.assertEqual(queue.prev_item()["uuid"], "u3")   # шаг назад по новому порядку
+
+
+class RandomQueueTests(unittest.TestCase):
+    def test_random_items_shuffle_the_whole_list(self):
+        library = [{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(5)]
+        with mock.patch.object(server, "queue_items_from_uri",
+                               lambda uri: list(library)), \
+                mock.patch.object(server.random, "shuffle",
+                                  lambda items: items.reverse()):
+            items = server.random_queue_items()
+        self.assertEqual([item["uuid"] for item in items],
+                         ["u4", "u3", "u2", "u1", "u0"])
+
+
+class CoverStoreTests(unittest.TestCase):
+    def test_player_cover_replaces_cached_album_and_song(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            covers = Path(tmp)
+            store = server.CoverStore()
+            meta = {"album": "Honest Album", "artist": "Honest Artist",
+                    "title": "Honest Song"}
+            album_key = store.key_of("Honest Album", "Honest Artist")
+            old, fresh = b"old" * 100, b"\xff\xd8\xff" + b"new" * 100
+            store._write(album_key, old)
+            store.mem[album_key] = old
+            (covers / (album_key + ".miss")).touch()
+
+            store.save_player_cover(fresh, meta)
+
+            self.assertEqual(store.get("Honest Album", "Honest Artist"), fresh)
+            self.assertEqual(store.get_song("Honest Song", "Honest Artist"),
+                             fresh)
+            self.assertFalse((covers / (album_key + ".miss")).exists())
+            self.assertEqual(len(list(covers.glob(album_key + ".*"))), 1)
 
 
 class CatalogTests(unittest.TestCase):

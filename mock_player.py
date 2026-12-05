@@ -22,6 +22,8 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("HIBY_DISCOVERY", "0")   # импорт server.py не должен поднимать UDP-слушатели
+# импорт server.py создаёт PLAYER и иначе полез бы к реальному R1 из config.json
+os.environ.setdefault("HIBY_HOST", "127.0.0.1:1")
 from server import (FrameReader, Message, decode_args, encode_args, frames_for,  # noqa: E402
                     aid, SVC_SDP, SVC_DEV_INFO, SVC_MEDIA_INFO, SVC_MEDIA_CTRL,
                     SVC_MEDIA_LIST, MSG_CALL, MSG_RETURN, MSG_SIGNAL)

@@ -314,6 +314,41 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .row.playing b { color: var(--accent); }
 .row.playing .idx { color: var(--accent); }
 
+/* ---- очередь ---- */
+.qrow { display: flex; align-items: center; border-top: 1px solid var(--hair); }
+.rows li:first-child .qrow { border-top: 0; }
+.qrow:hover { background: var(--hover); }
+.qrow .qmain { flex: 1; min-width: 0; width: auto; border-top: 0; padding-right: 4px; }
+.qrow .qmain:hover { background: none; }   /* подсветка — у всей строки, не у кнопки */
+.qrow.current .qmain .meta b { color: var(--accent); }
+.qrow.current .qmain .idx { color: var(--accent); }
+.qdrag { flex: none; padding: 0 0 0 9px; color: var(--text2); opacity: 0;
+         font-size: 13px; letter-spacing: -2px; cursor: grab; user-select: none; }
+.qrow:hover .qdrag { opacity: .75; }
+.qremove { flex: none; width: 34px; height: 34px; margin-right: 10px; border-radius: 50%;
+           display: grid; place-items: center; color: var(--text2); opacity: 0;
+           transition: opacity .12s, background .12s, color .12s; }
+.qrow:hover .qremove, .qremove:focus-visible { opacity: 1; }
+.qremove:hover { background: var(--active); color: var(--danger); }
+.qremove svg { width: 15px; height: 15px; fill: currentColor; }
+.qitem.dragging { opacity: .4; }
+.qitem.dragover .qrow { box-shadow: inset 0 2px 0 var(--accent); }
+
+/* ---- контекстное меню ---- */
+.ctxmenu {
+  position: fixed; z-index: 80; min-width: 214px; max-width: min(320px, calc(100vw - 16px));
+  padding: 6px; background: var(--surface); border: 1px solid var(--hair);
+  border-radius: 11px; box-shadow: var(--card-shadow);
+}
+.ctxmenu button {
+  display: block; width: 100%; padding: 8px 10px; border-radius: 7px;
+  text-align: left; font-size: 14px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.ctxmenu button:hover { background: var(--hover); }
+.ctxmenu button.danger { color: var(--danger); }
+.ctxmenu .ctx-sep { height: 1px; margin: 5px 4px; background: var(--hair); }
+
 /* индикатор играющего трека - три дрожащие полоски */
 .bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; }
 .bars i { width: 3px; background: var(--accent); border-radius: 1.5px; animation: bar 1s ease infinite; }
@@ -739,7 +774,7 @@ const NAV = [
   ["Песни", "1#1@[01]", "i-note"],
   ["Избранное", "1#1@[08]", "i-heart"],
   ["Недавние", "1#1@[09]", "i-clock"],
-  ["Очередь", "1#1@[00]", "i-list"],
+  ["Очередь", "queue", "i-list"],
   ["Папки", ROOT_FILES, "i-folder"],
 ];
 
@@ -752,6 +787,7 @@ let searchKind = "songs";
 let lastPlayError = null;
 let favSet = new Set();        // uuid треков в «Избранном» плеера
 let favAt = 0, favBusy = false;
+let queueSig = "";             // подпись для перерисовки страницы очереди
 
 /* ======================================================= API */
 async function api(path, body) {
@@ -859,7 +895,14 @@ function pumpCovers() {
 
 /* ======================================================= состояние */
 function render(s) {
-  const prev = S; S = s;
+  const prev = S;
+  /* /api/state присылает очередь без списка треков; если версия та же,
+     оставляем уже загруженный полный список, чтобы страница не мигала */
+  if (S.queue && Array.isArray(S.queue.items) && s.queue &&
+      s.queue.version === S.queue.version) {
+    s.queue = Object.assign({}, s.queue, { items: S.queue.items });
+  }
+  S = s;
   const linked = !!s.connected;
   $("status").className = "status" + (linked ? " on" : s.connecting ? " busy" : "");
   $("status2").className = "st" + (linked ? " on" : s.connecting ? " busy" : "");
@@ -896,7 +939,10 @@ function render(s) {
     $(id).querySelector("use").setAttribute("href", playing ? "#i-pause" : "#i-play");
     $(id).setAttribute("aria-label", playing ? "Пауза" : "Играть");
   }
-  const mode = MODES[s.play_mode] || MODES[1];
+  // «Вперемешку» при активной очереди делает мост: R1 при этом в «подряд»,
+  // но пользователю показываем shuffle — список очереди уже перемешан.
+  const modeId = (s.queue && s.queue.shuffle) ? 4 : (s.play_mode || 1);
+  const mode = MODES[modeId] || MODES[1];
   for (const id of ["btn-mode", "ov-mode"]) {
     $(id).querySelector("use").setAttribute("href", "#" + mode[1]);
     $(id).setAttribute("aria-label", "Режим: " + mode[0]);
@@ -929,6 +975,17 @@ function render(s) {
   for (const k of ["ov-prev", "ov-play", "ov-next", "ov-mode", "seek", "vol", "ov-seek", "ov-vol"])
     $(k).disabled = !linked;
   if (s.uuid !== prev.uuid) markPlaying();
+  const qState = s.queue || { items: null, pos: -1, owner: false, count: 0, version: -1 };
+  const qSig = queueSignature(qState);
+  const activeView = stack[stack.length - 1];
+  if (qSig !== queueSig) {
+    queueSig = qSig;
+    updateQueueNav();
+    if (!Array.isArray(qState.items)) refreshQueue();
+    else if (activeView && activeView.view === QUEUE_VIEW) renderQueueView();
+  } else if (activeView && activeView.view === QUEUE_VIEW && linked !== prev.connected) {
+    renderQueueView();
+  }
   updateFavButton();
   if (linked && (!prev.connected || s.uuid !== prev.uuid)) loadFavourites();
   tick();
@@ -1021,7 +1078,10 @@ fetch("/api/state").then(r => r.json()).then(render).catch(() => {});
 $("btn-play").onclick = $("ov-play").onclick = () => control("toggle");
 $("btn-prev").onclick = $("ov-prev").onclick = () => control("prev");
 $("btn-next").onclick = $("ov-next").onclick = () => control("next");
-$("btn-mode").onclick = $("ov-mode").onclick = () => control("mode", ((S.play_mode || 1) % 4) + 1);
+$("btn-mode").onclick = $("ov-mode").onclick = () => {
+  const cur = (S.queue && S.queue.shuffle) ? 4 : (S.play_mode || 1);
+  control("mode", (cur % 4) + 1);
+};
 
 function bindSeek(id) {
   const r = $(id);
@@ -1130,9 +1190,9 @@ async function loadFavourites(force) {
   } catch { /* мост недоступен: EventSource переподключится */ }
   updateFavButton();
 }
-async function toggleFavourite() {
-  if (!S.connected || !S.uuid || favBusy) return;
-  const uuid = S.uuid, want = !favSet.has(uuid);
+async function toggleFavouriteUuid(uuid) {
+  if (!S.connected || !uuid || favBusy) return;
+  const want = !favSet.has(uuid);
   favBusy = true; updateFavButton();
   try {
     const r = await api("/api/favorite", { uuid, value: want });
@@ -1153,8 +1213,304 @@ async function toggleFavourite() {
     favBusy = false; updateFavButton();
   }
 }
+async function toggleFavourite() {
+  if (S.uuid) await toggleFavouriteUuid(S.uuid);
+}
 $("ov-fav").onclick = toggleFavourite;
 $("np-fav").onclick = toggleFavourite;
+
+/* ---- клиентская очередь: R1 получает только play_uuid на конкретный трек ---- */
+const QUEUE_VIEW = "queue";
+function queueState() {
+  return S.queue || { items: null, pos: -1, owner: false, count: 0, version: -1 };
+}
+function queueSignature(q) {
+  q = q || {};
+  if (q.version != null) return "v" + q.version;   // версия есть и в компактном состоянии
+  return (q.items || []).map((it) => it.id).join(",") + "|" +
+    (q.pos == null ? -1 : q.pos) + "|" + (q.owner ? 1 : 0);
+}
+function updateQueueNav() {
+  const b = document.querySelector('#nav button[data-nav="8"]');
+  if (!b) return;
+  const q = queueState();
+  const name = q.count ? "Очередь · " + q.count : "Очередь";
+  b.children[1].textContent = name;
+  b.setAttribute("aria-label", name + (q.owner ? ", играет" : ""));
+}
+function applyQueue(q) {
+  if (!q) return;
+  S.queue = q;
+  queueSig = queueSignature(q);
+  updateQueueNav();
+  const v = stack[stack.length - 1];
+  if (v && v.view === QUEUE_VIEW) renderQueueView();
+}
+let queueFetching = false;
+async function refreshQueue() {
+  /* В /api/state очередь компактная (без списка), полный список берём здесь. */
+  if (!S.connected || queueFetching) return;
+  queueFetching = true;
+  try {
+    const r = await api("/api/queue");
+    if (r.queue) applyQueue(r.queue);
+  } catch (e) {
+    /* не критично: попробуем при следующем изменении состояния */
+  } finally {
+    queueFetching = false;
+  }
+}
+async function queueApi(body) {
+  const r = await api("/api/queue", body);
+  if (r.queue) applyQueue(r.queue);
+  return r;
+}
+async function queueAdd(items, position) {
+  const list = (items || []).filter((item) => item && item.uuid);
+  if (!list.length) return;
+  try {
+    const r = await queueApi({ action: "add", items: list, position });
+    if (!r.ok) return toast("Не удалось добавить в очередь");
+    if (position === "next") {
+      toast(list.length > 1
+        ? "Следующими: " + list.length + " " + plural(list.length, "трек", "трека", "треков")
+        : "Следующим: " + (list[0].name || "трек"));
+    } else {
+      toast("В очередь: " + list.length + " " + plural(list.length, "трек", "трека", "треков"));
+    }
+  } catch (e) { toast(e.message); }
+}
+async function queueAddList(uri, position) {
+  if (!uri) return;
+  try {
+    toast("Добавляю в очередь…");
+    const r = await queueApi({ action: "add_list", uri, position });
+    if (!r.ok) return toast("Не удалось добавить в очередь");
+    toast(position === "next" ? "Добавлено следующими" : "Добавлено в очередь");
+  } catch (e) { toast(e.message); }
+}
+let queueRandomBusy = false;
+async function queueRandom() {
+  if (queueRandomBusy) return;
+  queueRandomBusy = true;
+  try {
+    toast("Добавляю медиатеку вперемешку…");
+    const r = await queueApi({ action: "add_random" });
+    if (!r.ok || !r.added) return toast("Не удалось добавить медиатеку");
+    toast("В очередь вперемешку: " + r.added + " " +
+      plural(r.added, "трек", "трека", "треков"));
+  } catch (e) { toast(e.message); }
+  finally { queueRandomBusy = false; }
+}
+async function queuePlay(index) {
+  try {
+    const r = await queueApi({ action: "play", index });
+    if (!r.ok || !r.added) toast("Не удалось запустить очередь");
+  } catch (e) { toast(e.message); }
+}
+async function queueRemove(id) {
+  try { await queueApi({ action: "remove", id }); }
+  catch (e) { toast(e.message); }
+}
+async function queueClear() {
+  if (!queueState().count) return;
+  try { await queueApi({ action: "clear" }); toast("Очередь очищена"); }
+  catch (e) { toast(e.message); }
+}
+async function queueMove(id, to) {
+  try { await queueApi({ action: "move", id, to }); }
+  catch (e) { toast(e.message); }
+}
+function catalogQueueItem(track, album) {
+  const al = album || catalogAlbum(track.album_key);
+  const uri = (al && al.device) ? ("2#1@[05]" + al.device) : "1#1@[01]";
+  return { uri, uuid: track.uuid, name: track.name,
+           artist: track.artist || (al && al.artist) || "",
+           album: (al && al.name) || "" };
+}
+function catalogQueueItems(tracks, album) {
+  return (tracks || []).map((track) => catalogQueueItem(track, album));
+}
+
+/* контекстное меню */
+let ctxEl = null;
+function closeContextMenu() {
+  if (!ctxEl) return;
+  ctxEl.remove();
+  ctxEl = null;
+}
+function showContextMenu(x, y, entries) {
+  closeContextMenu();
+  const menu = document.createElement("div");
+  menu.className = "ctxmenu";
+  menu.setAttribute("role", "menu");
+  for (const entry of entries || []) {
+    if (entry.sep) {
+      const sep = document.createElement("div");
+      sep.className = "ctx-sep";
+      menu.append(sep);
+      continue;
+    }
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "menuitem");
+    if (entry.danger) b.className = "danger";
+    b.textContent = entry.label;
+    b.onclick = (e) => { e.stopPropagation(); closeContextMenu(); entry.action(); };
+    menu.append(b);
+  }
+  document.body.append(menu);
+  const box = menu.getBoundingClientRect();
+  menu.style.left = Math.max(6, Math.min(x, innerWidth - box.width - 8)) + "px";
+  menu.style.top = Math.max(6, Math.min(y, innerHeight - box.height - 8)) + "px";
+  ctxEl = menu;
+}
+document.addEventListener("pointerdown", (e) => {
+  if (ctxEl && !ctxEl.contains(e.target)) closeContextMenu();
+});
+window.addEventListener("resize", closeContextMenu);
+document.addEventListener("scroll", closeContextMenu, true);
+
+function trackQueueItem(body) {
+  return { uri: body.uri || "", uuid: body.uuid || "",
+           dir: body.dir || "", file: body.file || "", track: body.track || "",
+           name: body.name || "", artist: body.artist || "", album: body.album || "" };
+}
+function showTrackMenu(e, body) {
+  e.preventDefault();
+  e.stopPropagation();
+  const item = trackQueueItem(body);
+  const entries = [
+    { label: "Играть", action: () => play(body) },
+    { sep: true },
+    { label: "Следующим", action: () => queueAdd([item], "next") },
+    { label: "В конец очереди", action: () => queueAdd([item], "end") },
+  ];
+  if (body.uuid && !body.track) {
+    entries.push({ sep: true });
+    entries.push({
+      label: favSet.has(body.uuid) ? "Убрать из избранного" : "В избранное",
+      action: () => toggleFavouriteUuid(body.uuid),
+    });
+  }
+  showContextMenu(e.clientX, e.clientY, entries);
+}
+function showQueueItemMenu(e, item, index) {
+  e.preventDefault();
+  e.stopPropagation();
+  showContextMenu(e.clientX, e.clientY, [
+    { label: "Играть с этого трека", action: () => queuePlay(index) },
+    { label: "Убрать из очереди", action: () => queueRemove(item.id), danger: true },
+    { sep: true },
+    { label: "Очистить очередь", action: queueClear, danger: true },
+  ]);
+}
+
+function queueRow(item, index, q) {
+  const li = document.createElement("li");
+  li.className = "qitem";
+  li.draggable = true;
+  const current = q.owner && index === q.pos;
+  const row = document.createElement("div");
+  row.className = "qrow" + (current ? " current" : "");
+
+  const grip = document.createElement("span");
+  grip.className = "qdrag";
+  grip.setAttribute("aria-hidden", "true");
+  grip.textContent = "⋮⋮";
+
+  const main = document.createElement("button");
+  main.type = "button";
+  main.className = "row qmain";
+  main.dataset.uuid = item.uuid || "";
+  main.dataset.index = index + 1;
+  main.innerHTML = '<span class="idx"></span>' +
+    '<span class="thumb" style="' + artStyle(item.name) + '"></span>' +
+    '<span class="meta"><b></b><span></span></span>' +
+    '<span class="badge"></span>';
+  main.querySelector(".idx").textContent = index + 1;
+  const thumb = main.querySelector(".thumb");
+  thumb.textContent = (item.name || "♪").trim().charAt(0).toUpperCase();
+  if (item.album) {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.dataset.src = coverApi({ album: item.album, artist: item.artist });
+    thumb.prepend(img);
+    applyCover(img);
+  }
+  main.querySelector(".meta b").textContent = item.name || "(без названия)";
+  main.querySelector(".meta span").textContent =
+    [item.artist, item.album].filter(Boolean).join(" · ");
+  main.querySelector(".badge").textContent = current ? "сейчас" : "";
+  main.onclick = () => queuePlay(index);
+  main.oncontextmenu = (e) => showQueueItemMenu(e, item, index);
+
+  const del = document.createElement("button");
+  del.type = "button";
+  del.className = "qremove";
+  del.title = "Убрать из очереди";
+  del.setAttribute("aria-label", "Убрать «" + (item.name || "трек") + "» из очереди");
+  del.innerHTML = '<svg><use href="#i-close"/></svg>';
+  del.onclick = (e) => { e.stopPropagation(); queueRemove(item.id); };
+
+  li.addEventListener("dragstart", (e) => {
+    li.classList.add("dragging");
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", String(item.id));
+  });
+  li.addEventListener("dragend", () => li.classList.remove("dragging"));
+  li.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    li.classList.add("dragover");
+  });
+  li.addEventListener("dragleave", () => li.classList.remove("dragover"));
+  li.addEventListener("drop", (e) => {
+    e.preventDefault();
+    li.classList.remove("dragover");
+    const id = +e.dataTransfer.getData("text/plain");
+    if (id) queueMove(id, index);
+  });
+
+  row.append(grip, main, del);
+  li.append(row);
+  return li;
+}
+
+function renderQueueView() {
+  const q = queueState();
+  $("view-title").textContent = "Очередь";
+  $("view-count").textContent = q.count
+    ? q.count + " " + plural(q.count, "трек", "трека", "треков") +
+      (q.owner ? " · очередь играет" : "")
+    : "";
+  const acts = $("view-actions");
+  acts.replaceChildren();
+  if (!q.count) {
+    const rnd = actBtn("+ Случайные песни", queueRandom);
+    rnd.disabled = !S.connected;
+    acts.append(rnd);
+  }
+  const playBtn = actBtn("Играть", () => queuePlay(0));
+  playBtn.disabled = !q.count || !S.connected;
+  const clearBtn = actBtn("Очистить", queueClear, true);
+  clearBtn.disabled = !q.count;
+  acts.append(playBtn, clearBtn);
+  $("grid").replaceChildren();
+  $("more").hidden = true;
+  const rows = $("rows");
+  rows.replaceChildren();
+  if (!q.count) {
+    rows.append(emptyRow("Очередь пуста. Нажмите правой кнопкой на трек и выберите «Следующим» или «В конец очереди»."));
+    return;
+  }
+  if (!Array.isArray(q.items)) {
+    rows.append(emptyRow("Загружаю очередь…"));
+    return;
+  }
+  q.items.forEach((item, index) => rows.append(queueRow(item, index, q)));
+  markPlaying();
+}
 $("btn-expand").onclick = openOverlay;
 $("np-cover").onclick = openOverlay;
 $("np-titles").onclick = openOverlay;
@@ -1214,6 +1570,7 @@ function buildNav() {
     b.onclick = () => { openNav(i); closeSidebar(); };
     nav.append(b);
   });
+  updateQueueNav();
 }
 function openNav(i) {
   activeNav = i;
@@ -1221,6 +1578,12 @@ function openNav(i) {
   const [, uri] = NAV[i];
   $("seg").hidden = true;
   stack = [];
+  if (uri === QUEUE_VIEW) {
+    stack = [{ view: QUEUE_VIEW, title: "Очередь" }];
+    renderView(false);
+    refreshQueue();
+    return;
+  }
   if (uri === "1#0@[03]") { stack = [catalogRoot("artists")]; load(true); return; }
   if (uri === "1#0@[05]") { stack = [catalogRoot("albums")]; load(true); return; }
   push(uri, NAV[i][0]);
@@ -1236,6 +1599,10 @@ function popTo(n) { stack.length = n + 1; load(true); }
 async function load(fresh) {
   const v = stack[stack.length - 1];
   if (!v) return;
+  if (v.view === QUEUE_VIEW) {           // очередь хранится в мосте
+    renderQueueView();
+    return;
+  }
   if (v.view) {                         // каталог артистов/альбомов
     if (fresh) renderView(true);
     try {
@@ -1391,6 +1758,18 @@ function catalogCard(o) {
   b.querySelector(".csub").textContent = o.sub || "";
   b.querySelector(".playover").onclick = (e) => { e.stopPropagation(); if (o.onPlay) o.onPlay(); };
   b.onclick = o.onClick;
+  if (o.onQueue) {
+    b.oncontextmenu = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      showContextMenu(e.clientX, e.clientY, [
+        { label: "Слушать", action: () => o.onPlay && o.onPlay() },
+        { sep: true },
+        { label: "Следующим", action: () => o.onQueue("next") },
+        { label: "В конец очереди", action: () => o.onQueue("end") },
+      ]);
+    };
+  }
   return b;
 }
 function catalogArtistCard(artist) {
@@ -1402,6 +1781,7 @@ function catalogArtistCard(artist) {
     cover: artistCover(artist),
     onClick: () => pushCatalogArtist(artist),
     onPlay: () => { if (tracks[0]) playCatalogTrack(tracks[0]); },
+    onQueue: (position) => queueAdd(catalogQueueItems(tracks), position),
   });
 }
 function catalogAlbumCard(album, artistPage) {
@@ -1416,6 +1796,7 @@ function catalogAlbumCard(album, artistPage) {
     cover: albumCover(album),
     onClick: () => pushCatalogAlbum(album),
     onPlay: () => { if (tracks[0]) playCatalogTrack(tracks[0], album); },
+    onQueue: (position) => queueAdd(catalogQueueItems(tracks, album), position),
   });
 }
 async function playCatalogTrack(track, album, shuffle) {
@@ -1450,6 +1831,13 @@ function catalogTrackRow(track, i, album) {
   b.querySelector(".meta b").textContent = track.name;
   b.querySelector(".meta span").textContent = track.artist || album.artist || "";
   b.onclick = () => playCatalogTrack(track, album);
+  const al = album || catalogAlbum(track.album_key);
+  const queueUri = (al && al.device) ? ("2#1@[05]" + al.device) : "1#1@[01]";
+  b.oncontextmenu = (e) => showTrackMenu(e, {
+    uri: queueUri, uuid: track.uuid, name: track.name,
+    artist: track.artist || (al && al.artist) || "",
+    album: (al && al.name) || "",
+  });
   li.append(b);
   return li;
 }
@@ -1490,6 +1878,7 @@ function renderCatalogView(v) {
       const t = randomItem(tracks);
       if (t) playCatalogTrack(t, null, true);
     }, true));
+    acts.append(actBtn("В очередь", () => queueAdd(catalogQueueItems(tracks), "end"), true));
     for (const album of albums) grid.append(catalogAlbumCard(album, true));
     return;
   }
@@ -1504,6 +1893,7 @@ function renderCatalogView(v) {
       const t = randomItem(tracks);
       if (t) playCatalogTrack(t, album, true);
     }, true));
+    acts.append(actBtn("В очередь", () => queueAdd(catalogQueueItems(tracks, album), "end"), true));
     tracks.forEach((track, i) => rows.append(catalogTrackRow(track, i, album)));
     if (!tracks.length) rows.append(emptyRow("Список пуст"));
   }
@@ -1608,6 +1998,7 @@ function renderView(loading) {
   });
 
   $("view-title").textContent = v.title;
+  if (v.view === QUEUE_VIEW) { renderQueueView(); return; }
   if (v.view) { renderCatalogView(v); markPlaying(); return; }
   $("view-count").textContent = v.size == null ? "" :
     v.size + " " + (v.kind === "songs" ? plural(v.size, "трек", "трека", "треков")
@@ -1672,6 +2063,13 @@ function actBtn(label, fn, ghost) {
   return b;
 }
 
+function songsUriForCard(v, it) {
+  if (isFiles(v.uri)) return null;
+  const uri = childUri(v.uri, it);
+  /* список списков (артист → альбомы, жанр → альбомы) в очередь не годится */
+  return (uri.length > 2 && uri[2] === "0") ? null : uri;
+}
+
 function cardCell(v, it) {
   const b = document.createElement("button");
   b.className = "card";
@@ -1696,6 +2094,20 @@ function cardCell(v, it) {
   b.querySelector(".csub").textContent = sub;
   b.querySelector(".playover").onclick = (e) => { e.stopPropagation(); play({ uri: childUri(v.uri, it), index: 0 }); };
   b.onclick = () => push(childUri(v.uri, it), it.name);
+  const queueUri = songsUriForCard(v, it);
+  b.oncontextmenu = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const entries = [
+      { label: "Слушать", action: () => play({ uri: childUri(v.uri, it), index: 0 }) },
+    ];
+    if (queueUri) {
+      entries.push({ sep: true },
+        { label: "Следующим", action: () => queueAddList(queueUri, "next") },
+        { label: "В конец очереди", action: () => queueAddList(queueUri, "end") });
+    }
+    showContextMenu(e.clientX, e.clientY, entries);
+  };
   return b;
 }
 
@@ -1730,6 +2142,10 @@ function songRow(v, it, i) {
     it.sample_bits ? it.sample_bits + " бит" : "",
   ].filter(Boolean).join(" · ");
   b.onclick = () => play({ uri: v.uri, uuid: it.uuid });
+  b.oncontextmenu = (e) => showTrackMenu(e, {
+    uri: v.uri, uuid: it.uuid, name: it.name || "",
+    artist: it.artist || "", album: album || "",
+  });
   li.append(b);
   return li;
 }
@@ -1749,8 +2165,14 @@ function fileRow(v, it) {
     b.onclick = () => push(fileChildUri(v.uri, it), it.name);
   } else if (isAudioFile(it)) {
     b.querySelector(".meta span").textContent = ext(it.uuid);
-    if (/\.cue$/i.test(it.uuid)) b.onclick = () => openTracks(v.uri.slice(8), it);
-    else b.onclick = () => play({ uri: v.uri, uuid: it.uuid });
+    if (/\.cue$/i.test(it.uuid)) {
+      b.onclick = () => openTracks(v.uri.slice(8), it);
+    } else {
+      b.onclick = () => play({ uri: v.uri, uuid: it.uuid });
+      b.oncontextmenu = (e) => showTrackMenu(e, {
+        uri: v.uri, uuid: it.uuid, name: it.name || "",
+      });
+    }
   } else {
     b.querySelector(".meta span").textContent = "Папка";
     b.onclick = () => push(fileChildUri(v.uri, it), it.name);
@@ -1766,6 +2188,9 @@ function trackRow(tr, v) {
   b.querySelector(".idx").textContent = tr.number;
   b.querySelector(".meta b").textContent = tr.name;
   b.onclick = () => play({ dir: v.dir, file: v.file, track: tr.uuid });
+  b.oncontextmenu = (e) => showTrackMenu(e, {
+    dir: v.dir, file: v.file, track: tr.uuid, name: tr.name || "",
+  });
   li.append(b);
   return li;
 }
