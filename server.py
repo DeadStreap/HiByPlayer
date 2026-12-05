@@ -36,11 +36,13 @@ import hashlib
 import json
 import os
 import queue
+import re
 import socket
 import struct
 import sys
 import threading
 import time
+import unicodedata
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -132,6 +134,204 @@ URI_ALBUMS = "1#0@[05]"
 URI_FILES_ROOT = "2#0@[06]\\"
 URI_FAVOURITES = "1#1@[08]"
 URI_RECENT = "1#1@[09]"
+
+LOOSE_ALBUM = "(синглы и loose-файлы)"
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\ufeff]")
+_ALBUM_YEAR_RE = re.compile(r"^[\s(]*((?:19|20)\d{2})[\s)]*\s*[-\u2013\u2014]?\s*")
+_PATH_RE = re.compile(r"<path>(.*?)<cue_id>", re.S)
+
+
+def clean_text(value):
+    """Строка с провода без управляющих/невидимых символов, NFC, trim."""
+    text = str(value or "").replace("\u00a0", " ")
+    text = _CONTROL_RE.sub("", text)
+    try:
+        text = unicodedata.normalize("NFC", text)
+    except Exception:
+        pass
+    return text.strip()
+
+
+def song_path_parts(uuid):
+    """Путь трека из uuid плеера: <path>a:\\Artist\\Album\\file<cue_id>…"""
+    match = _PATH_RE.search(str(uuid or ""))
+    raw = match.group(1) if match else str(uuid or "")
+    path = clean_text(raw).replace("\\", "/")
+    path = re.sub(r"^[A-Za-z]:/?", "", path)
+    return [part for part in (clean_text(p) for p in path.split("/")) if part]
+
+
+def album_display(name):
+    """Название альбома без года папки: «(2023) - ANEMONE» → «ANEMONE»."""
+    text = clean_text(name)
+    stripped = _ALBUM_YEAR_RE.sub("", text)
+    return stripped or text
+
+
+def album_year(name):
+    match = _ALBUM_YEAR_RE.match(clean_text(name))
+    return int(match.group(1)) if match else None
+
+
+def _natural_key(value):
+    return [int(part) if part.isdigit() else part.casefold()
+            for part in re.split(r"(\d+)", str(value or ""))]
+
+
+def build_catalog_index(songs, album_names=None):
+    """Сгруппировать треки по папкам, как в HiByStats: артист = папка,
+    альбом = подпапка. Теги «A, B» не разбивают артиста на фиты."""
+    devices = {}
+    for name in album_names or []:
+        key = album_display(name).casefold()
+        if key and key not in devices:
+            devices[key] = clean_text(name)
+
+    artists, albums, tracks = {}, {}, []
+    for song in songs or []:
+        parts = song_path_parts(song.get("uuid"))
+        if len(parts) >= 2:
+            artist = parts[0]
+            folder = parts[1] if len(parts) >= 3 else ""
+        else:                                # мок/плеер без пути: берём теги
+            artist = clean_text(song.get("artist"))
+            folder = clean_text(song.get("album"))
+        artist = artist or "Без исполнителя"
+        display = album_display(folder) if folder else LOOSE_ALBUM
+        year = album_year(folder) if folder else None
+        artist_key = artist.casefold()
+        album_key = artist_key + "\x1f" + display.casefold()
+
+        entry = artists.get(artist_key)
+        if entry is None:
+            entry = artists[artist_key] = {
+                "name": artist, "tracks": 0, "album_keys": set(), "_names": {},
+                "_first": ""}
+        entry["_names"][artist] = entry["_names"].get(artist, 0) + 1
+        entry["tracks"] += 1
+        entry["album_keys"].add(album_key)
+
+        album = albums.get(album_key)
+        if album is None:
+            album = albums[album_key] = {
+                "artist": artist, "artist_key": artist_key, "name": display,
+                "folder": folder, "year": year, "tracks": 0,
+                "device": devices.get(display.casefold(), ""), "_names": {},
+                "_first": ""}
+        album["_names"][display] = album["_names"].get(display, 0) + 1
+        album["tracks"] += 1
+
+        filename = parts[-1] if parts else ""
+        title = clean_text(song.get("name")) or clean_text(
+            re.sub(r"\.[a-z0-9]+$", "", filename, flags=re.I))
+        title = title or filename or "Без названия"
+        if not entry["_first"]:
+            entry["_first"] = title
+        if not album["_first"]:
+            album["_first"] = title
+        tracks.append({
+            "name": title or filename or "Без названия",
+            "uuid": song.get("uuid") or "",
+            "artist": artist, "artist_key": artist_key,
+            "album": display, "album_key": album_key,
+            "year": year, "index": song.get("index"),
+            "_sort": _natural_key(filename or title),
+        })
+
+    for entry in artists.values():
+        if entry["_names"]:
+            entry["name"] = max(entry["_names"].items(),
+                                key=lambda kv: (kv[1], kv[0]))[0]
+        entry.pop("_names", None)
+    for album in albums.values():
+        if album["_names"]:
+            album["name"] = max(album["_names"].items(),
+                                key=lambda kv: (kv[1], kv[0]))[0]
+        album.pop("_names", None)
+        album["device"] = album["device"] or devices.get(
+            album["name"].casefold(), "")
+
+    tracks.sort(key=lambda t: (t["artist_key"], t["year"] or 9999,
+                               t["album_key"], t["_sort"]))
+    for track in tracks:
+        track.pop("_sort", None)
+
+    by_artist = {}
+    for album in albums.values():
+        by_artist.setdefault(album["artist_key"], []).append(album)
+
+    out_albums = []
+    for album_key, album in albums.items():
+        owner = artists[album["artist_key"]]
+        out_albums.append({
+            "key": album_key,
+            "name": album["name"], "folder": album["folder"],
+            "artist": owner["name"], "artist_key": album["artist_key"],
+            "year": album["year"], "tracks": album["tracks"],
+            "device": album["device"],
+            "cover_album": ((album["device"] or album["name"])
+                            if album["folder"] else ""),
+            "cover_artist": owner["name"],
+            "cover_song": album["_first"],
+        })
+    out_albums.sort(key=lambda a: (a["artist"].casefold(), a["year"] or 9999,
+                                   a["name"].casefold()))
+
+    out_artists = []
+    for key, entry in artists.items():
+        group = by_artist.get(key, [])
+        group.sort(key=lambda a: (a["folder"] == "", -a["tracks"],
+                                  a["year"] or 9999, a["name"].casefold()))
+        main = group[0] if group else None
+        out_artists.append({
+            "name": entry["name"], "key": key,
+            "tracks": entry["tracks"], "albums": len(entry["album_keys"]),
+            "cover_album": ((main["device"] or main["name"])
+                            if main and main["folder"] else ""),
+            "cover_artist": entry["name"],
+            "cover_song": entry["_first"],
+        })
+    out_artists.sort(key=lambda a: a["name"].casefold())
+
+    return {"ready": True, "songs": len(tracks), "artists": out_artists,
+            "albums": out_albums, "tracks": tracks}
+
+
+CATALOG_TTL = 300
+CATALOG_LOCK = threading.Lock()
+CATALOG = {"host": None, "at": 0.0, "data": None}
+
+
+def _fetch_list(link, uri):
+    size = max(int(link.list_size(uri) or 0), 0)
+    items = []
+    for start in range(0, size, 30):          # плеер отдаёт страницы по 30
+        items += link.list_page(uri, start, min(start + 29, size - 1))
+    return items
+
+
+def catalog_index(force=False):
+    """Полный список песен, сгруппированный по папкам. Кешируется по хосту."""
+    link = PLAYER.require()
+    host = PLAYER.host or ""
+    now = time.time()
+    with CATALOG_LOCK:
+        cached = CATALOG["data"]
+        if (not force and cached is not None and CATALOG["host"] == host
+                and now - CATALOG["at"] < CATALOG_TTL):
+            return cached
+        songs = _fetch_list(link, URI_ALL_SONGS)
+        try:
+            album_names = [it.get("name") or "" for it in
+                           _fetch_list(link, URI_ALBUMS)]
+        except Exception as e:                # без имён альбомов каталог тоже годен
+            log("список альбомов недоступен:", e)
+            album_names = []
+        data = build_catalog_index(songs, album_names)
+        data["host"] = host
+        data["built_at"] = int(now)
+        CATALOG.update(host=host, at=now, data=data)
+        return data
 
 
 def uri_album(name):
@@ -1383,6 +1583,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/list": self._list,
             "/api/meta": self._meta,
             "/api/tracks": self._tracks,
+            "/api/catalog": self._catalog,
         })
 
     def _static(self, name):
@@ -1467,6 +1668,9 @@ class Handler(BaseHTTPRequestHandler):
     def _tracks(self, q):
         link = PLAYER.require()
         self._send(200, {"tracks": link.track_info(uri_folder(q["dir"]), q["file"])})
+
+    def _catalog(self, q):
+        self._send(200, catalog_index(force=bool(q.get("refresh"))))
 
     # --- POST
     def do_POST(self):

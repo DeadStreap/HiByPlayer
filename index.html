@@ -413,9 +413,9 @@ input[type="range"]::-moz-range-thumb {
 .ov-close { position: absolute; top: 16px; left: 16px; z-index: 2; background: var(--hover); }
 .ov-close svg { transform: rotate(180deg); }
 .ov-body {
-  position: relative; width: min(400px, 100%); text-align: center;
-  --cover: min(400px, calc(100vw - 72px),
-               max(120px, calc(100vh - var(--chrome) - 336px)));
+  position: relative; top: 14px; width: min(460px, 100%); text-align: center;
+  --cover: min(440px, calc(100vw - 64px),
+               max(140px, calc(100vh - var(--chrome) - 330px)));
 }
 .ov-cover {
   width: var(--cover); height: var(--cover); margin: 0 auto; border-radius: 18px;
@@ -424,48 +424,55 @@ input[type="range"]::-moz-range-thumb {
   color: rgba(255,255,255,.9); font-size: 56px; font-weight: 700;
   box-shadow: 0 18px 60px rgba(0,0,0,.35);
 }
-.ov-titles { margin: 26px 0 0; }
-.ov-titles b { display: block; font-size: clamp(20px, 5vw, 25px); font-weight: 700; letter-spacing: -.02em;
-               white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-titles { margin: 18px 0 0; }
+.ov-title {
+  display: block; width: 100%; max-width: 100%; margin: 0; padding: 2px 8px;
+  border: 0; border-radius: 8px; background: none; color: inherit;
+  font: inherit; font-size: clamp(19px, 4.6vw, 23px); font-weight: 700;
+  letter-spacing: -.02em; line-height: 1.25; text-align: center;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ov-title[data-clickable="true"] { cursor: pointer; }
+.ov-title[data-clickable="true"]:hover { color: var(--accent); background: var(--hover); }
 .ov-artist {
-  display: block; max-width: 100%; margin: 3px auto 0; padding: 2px 8px;
+  display: block; max-width: 100%; margin: 2px auto 0; padding: 1px 8px;
   border: 0; border-radius: 7px; background: none;
-  font: inherit; font-size: 16px; color: var(--text2);
+  font: inherit; font-size: 14.5px; color: var(--text2);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .ov-artist[hidden] { display: none; }
 .ov-artist[data-clickable="true"] { cursor: pointer; }
 .ov-artist[data-clickable="true"]:hover { color: var(--accent); background: var(--hover); }
-.ov-scrub { margin-top: 22px; display: flex; align-items: center; gap: 10px; }
+.ov-scrub { margin-top: 14px; display: flex; align-items: center; gap: 10px; }
 .ov-scrub input { flex: 1; }
 .ov-scrub .times { font-size: 12px; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 4ch; }
-.ov-transport { display: flex; align-items: center; justify-content: center; gap: 26px; margin-top: 18px; }
-.ov-transport .iconbtn { width: 48px; height: 48px; }
-.ov-transport .iconbtn svg { width: 24px; height: 24px; }
-.ov-transport .iconbtn.main { width: 74px; height: 74px; background: var(--text); color: var(--bg); }
-.ov-transport .iconbtn.main svg { width: 32px; height: 32px; }
-.ov-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 26px; }
+.ov-transport { display: flex; align-items: center; justify-content: center; gap: 20px; margin-top: 12px; }
+.ov-transport .iconbtn { width: 42px; height: 42px; }
+.ov-transport .iconbtn svg { width: 21px; height: 21px; }
+.ov-transport .iconbtn.main { width: 58px; height: 58px; background: var(--text); color: var(--bg); }
+.ov-transport .iconbtn.main svg { width: 27px; height: 27px; }
+.ov-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 16px; }
 .ov-foot-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .ov-foot .vol { flex: 1; justify-content: flex-end; min-width: 0; }
-.ov-foot .vol input { flex: 1; width: auto; min-width: 70px; }
+.ov-foot .vol input { flex: 1; width: auto; min-width: 60px; }
 .ov-format { font-size: 12px; font-weight: 700; letter-spacing: .05em; color: var(--text2);
              font-variant-numeric: tabular-nums; white-space: nowrap;
              overflow: hidden; text-overflow: ellipsis; }
 
 /* низкое окно: плеер сжимается, а не обрезается */
 @media (max-height: 640px) {
-  .overlay { padding: 12px 20px; }
-  .ov-body { --cover: min(400px, calc(100vw - 64px),
-                 max(120px, calc(100vh - var(--chrome) - 260px))); }
-  .ov-titles { margin-top: 14px; }
-  .ov-titles b { font-size: clamp(18px, 4.5vw, 22px); }
-  .ov-artist { font-size: 14px; }
-  .ov-scrub { margin-top: 12px; }
-  .ov-transport { margin-top: 10px; gap: 20px; }
-  .ov-transport .iconbtn { width: 42px; height: 42px; }
-  .ov-transport .iconbtn.main { width: 58px; height: 58px; }
-  .ov-transport .iconbtn.main svg { width: 26px; height: 26px; }
-  .ov-foot { margin-top: 14px; }
+  .overlay { padding: 10px 18px; }
+  .ov-body { top: 10px; --cover: min(440px, calc(100vw - 56px),
+                 max(140px, calc(100vh - var(--chrome) - 240px))); }
+  .ov-titles { margin-top: 10px; }
+  .ov-title { font-size: 18px; }
+  .ov-artist { font-size: 13.5px; }
+  .ov-scrub { margin-top: 8px; }
+  .ov-transport { margin-top: 6px; gap: 16px; }
+  .ov-transport .iconbtn { width: 36px; height: 36px; }
+  .ov-transport .iconbtn.main { width: 48px; height: 48px; }
+  .ov-transport .iconbtn.main svg { width: 22px; height: 22px; }
+  .ov-foot { margin-top: 8px; }
 }
 
 /* ============================ мобильная раскладка ============================ */
@@ -502,12 +509,18 @@ input[type="range"]::-moz-range-thumb {
   .topbar .menu svg { width: 20px; height: 20px; fill: currentColor; }
   .content { padding: 18px 16px 110px; }
 }
-@media (max-width: 860px) { .npbar .prog, .npbar .vol, .npbar .modebtn { display: none; } }
+@media (max-width: 860px) {
+  .npbar .prog, .npbar .modebtn { display: none; }
+  .npbar .vol input { width: 84px; }
+}
 @media (max-width: 560px) {
   .npbar { gap: 10px; padding: 0 12px; }
   .np-left { gap: 10px; }
   .np-right { gap: 6px; }
   .np-cover { width: 42px; height: 42px; }
+  .npbar .vol { gap: 6px; }
+  .npbar .vol input { width: 64px; }
+  .npbar .vol-pct { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
@@ -672,7 +685,7 @@ input[type="range"]::-moz-range-thumb {
   <div class="ov-body">
     <button class="ov-cover" id="ov-cover" aria-label="Обложка">♪</button>
     <div class="ov-titles">
-      <b id="ov-title">Ничего не играет</b>
+      <button type="button" class="ov-title" id="ov-title">Ничего не играет</button>
       <button type="button" class="ov-artist" id="ov-artist" hidden></button>
     </div>
     <div class="ov-scrub">
@@ -852,13 +865,18 @@ function render(s) {
   $("connect-view").hidden = linked;
   $("library-view").hidden = !linked;
   if (s.host && !$("host").value) $("host").value = s.host;
+  if (linked && !prev.connected) { catalog = null; catalogPromise = null; }
   if (linked && !prev.connected && !stack.length) openNav(activeNav);
 
   const m = s.meta || {};
   const title = m.title || (linked ? "Ничего не играет" : "Не подключено");
   $("np-title").textContent = title;
   $("np-artist").textContent = [m.artist, m.album].filter(Boolean).join(" - ");
-  $("ov-title").textContent = title;
+  const titleBtn = $("ov-title");
+  titleBtn.textContent = title;
+  const canOpen = linked && !!(m.title && (m.album || m.artist));
+  titleBtn.dataset.clickable = canOpen ? "true" : "false";
+  titleBtn.title = canOpen ? "Перейти к альбому или артисту" : "";
   const artist = m.artist || "", subtitle = artist || m.album || "";
   const artistBtn = $("ov-artist");
   artistBtn.textContent = subtitle;
@@ -1082,12 +1100,8 @@ $("btn-expand").onclick = openOverlay;
 $("np-cover").onclick = openOverlay;
 $("np-titles").onclick = openOverlay;
 $("btn-close").onclick = () => setOverlay(false);
-$("ov-artist").onclick = () => {
-  const artist = (S.meta || {}).artist;
-  if (!artist) return;
-  setOverlay(false);
-  push("3#0@[03]" + artist + "@[05]", artist);
-};
+$("ov-title").onclick = openTrackTarget;
+$("ov-artist").onclick = openTrackArtist;
 $("overlay").addEventListener("click", (e) => { if (e.target === $("overlay")) setOverlay(false); });
 
 /* ---- подключение ---- */
@@ -1148,7 +1162,8 @@ function openNav(i) {
   const [, uri] = NAV[i];
   $("seg").hidden = true;
   stack = [];
-  if (i === 0) { stack = []; push(uri, "Медиатека"); return; }   // недостижимо, но пусть будет
+  if (uri === "1#0@[03]") { stack = [catalogRoot("artists")]; load(true); return; }
+  if (uri === "1#0@[05]") { stack = [catalogRoot("albums")]; load(true); return; }
   push(uri, NAV[i][0]);
 }
 
@@ -1161,6 +1176,23 @@ function popTo(n) { stack.length = n + 1; load(true); }
 
 async function load(fresh) {
   const v = stack[stack.length - 1];
+  if (!v) return;
+  if (v.view) {                         // каталог артистов/альбомов
+    if (fresh) renderView(true);
+    try {
+      await ensureCatalog();
+    } catch (e) {
+      if (stack[stack.length - 1] === v) {
+        $("grid").replaceChildren();
+        $("rows").replaceChildren(...[emptyRow(e.message)]);
+        $("more").hidden = true;
+      }
+      return;
+    }
+    if (stack[stack.length - 1] !== v) return;
+    renderView(false);
+    return;
+  }
   if (fresh) { v.items = []; v.size = null; renderView(true); }
   const qs = new URLSearchParams({ uri: v.uri, start: v.items.length, count: PAGE });
   if (v.size != null) qs.set("size", v.size);
@@ -1185,12 +1217,290 @@ function emptyRow(msg) {
   return li;
 }
 
+/* ======================================================= каталог артистов/альбомов */
+/* Сервер собирает весь список песен и группирует его по папкам: артист — верхняя
+   папка, альбом — подпапка. Так фиты из тегов «A, B, feat. C» не плодят
+   отдельные карточки, а обложки берутся у альбомов. */
+let catalog = null, catalogPromise = null;
+
+function ensureCatalog(force) {
+  if (catalog && !force) return Promise.resolve(catalog);
+  if (catalogPromise) return catalogPromise;
+  const qs = force ? "?refresh=1" : "";
+  catalogPromise = api("/api/catalog" + qs).then((data) => {
+    catalog = data;
+    catalogPromise = null;
+    return data;
+  }).catch((e) => {
+    catalogPromise = null;
+    throw e;
+  });
+  return catalogPromise;
+}
+function catalogRoot(view) {
+  return { view, title: view === "albums" ? "Альбомы" : "Артисты" };
+}
+function catalogAlbum(key) {
+  return catalog ? catalog.albums.find((a) => a.key === key) : null;
+}
+function catalogArtist(key) {
+  return catalog ? catalog.artists.find((a) => a.key === key) : null;
+}
+function catalogAlbumTracks(key) {
+  return catalog ? catalog.tracks.filter((t) => t.album_key === key) : [];
+}
+function normText(v) {
+  return String(v || "").trim().toLocaleLowerCase("ru");
+}
+function primaryArtistName(name) {
+  return String(name || "").split(/\s*(?:,|\bfeat\.?\b|\bft\.?\b)\s*/i)[0].trim();
+}
+function findCatalogArtistByName(name) {
+  if (!catalog || !name) return null;
+  const want = normText(name), primary = normText(primaryArtistName(name));
+  return catalog.artists.find((a) => normText(a.name) === want)
+      || catalog.artists.find((a) => normText(a.name) === primary)
+      || (primary.length > 1
+          ? catalog.artists.find((a) => {
+              const n = normText(a.name);
+              return n.includes(primary) || primary.includes(n);
+            })
+          : null);
+}
+function findCatalogAlbumByName(name) {
+  if (!catalog || !name) return null;
+  const want = normText(name);
+  return catalog.albums.find((a) => normText(a.name) === want)
+      || catalog.albums.find((a) => normText(a.device) === want)
+      || (want.length > 2
+          ? catalog.albums.find((a) => {
+              const n = normText(a.name);
+              return n.includes(want) || want.includes(n);
+            })
+          : null);
+}
+
+function setActiveNav(i) {
+  activeNav = i;
+  for (const b of $("nav").children) if (b.dataset.nav) b.setAttribute("aria-current", +b.dataset.nav === i);
+}
+function pushCatalogArtist(artist) {
+  const root = stack[0] && stack[0].view === "albums" ? catalogRoot("albums") : catalogRoot("artists");
+  stack = [root, { view: "catalog-artist", title: artist.name, artistKey: artist.key }];
+  setActiveNav(root.view === "albums" ? 1 : 2);
+  $("seg").hidden = true;
+  load(true);
+}
+function pushCatalogAlbum(album) {
+  const root = stack[0] && stack[0].view === "albums" ? catalogRoot("albums") : catalogRoot("artists");
+  stack = [root,
+           { view: "catalog-artist", title: album.artist, artistKey: album.artist_key },
+           { view: "catalog-album", title: album.name, albumKey: album.key }];
+  setActiveNav(root.view === "albums" ? 1 : 2);
+  $("seg").hidden = true;
+  load(true);
+}
+function openCatalogArtist(artist) { pushCatalogArtist(artist); }
+function openCatalogAlbum(album) { pushCatalogAlbum(album); }
+
+function artistCover(artist) {
+  if (artist.cover_album) return { album: artist.cover_album, artist: artist.cover_artist };
+  if (artist.cover_song) return { song: artist.cover_song, artist: artist.cover_artist };
+  return null;
+}
+function albumCover(album) {
+  if (album.cover_album) return { album: album.cover_album, artist: album.cover_artist };
+  if (album.cover_song) return { song: album.cover_song, artist: album.cover_artist };
+  return null;
+}
+function catalogCard(o) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "card";
+  b.innerHTML = '<div class="art" style="' + artStyle(o.title) + '"><span class="letter"></span>' +
+    '<span class="playover"><svg><use href="#i-play"/></svg></span></div>' +
+    '<div class="cname"></div><div class="csub"></div>';
+  const art = b.querySelector(".art");
+  if (o.cover) {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.dataset.src = coverApi(o.cover);
+    if (img.dataset.src) { art.prepend(img); applyCover(img); }
+  }
+  b.querySelector(".letter").textContent = (o.title || "♪").trim().charAt(0).toUpperCase();
+  b.querySelector(".cname").textContent = o.title || "(без названия)";
+  b.querySelector(".csub").textContent = o.sub || "";
+  b.querySelector(".playover").onclick = (e) => { e.stopPropagation(); if (o.onPlay) o.onPlay(); };
+  b.onclick = o.onClick;
+  return b;
+}
+function catalogArtistCard(artist) {
+  const tracks = catalog.tracks.filter((t) => t.artist_key === artist.key);
+  return catalogCard({
+    title: artist.name,
+    sub: artist.albums + " " + plural(artist.albums, "альбом", "альбома", "альбомов") +
+         " · " + artist.tracks + " " + plural(artist.tracks, "трек", "трека", "треков"),
+    cover: artistCover(artist),
+    onClick: () => pushCatalogArtist(artist),
+    onPlay: () => { if (tracks[0]) playCatalogTrack(tracks[0]); },
+  });
+}
+function catalogAlbumCard(album, artistPage) {
+  const sub = artistPage
+    ? [album.year, album.tracks + " " + plural(album.tracks, "трек", "трека", "треков")]
+        .filter(Boolean).join(" · ")
+    : album.artist + " · " + album.tracks + " " + plural(album.tracks, "трек", "трека", "треков");
+  const tracks = catalogAlbumTracks(album.key);
+  return catalogCard({
+    title: album.name,
+    sub,
+    cover: albumCover(album),
+    onClick: () => pushCatalogAlbum(album),
+    onPlay: () => { if (tracks[0]) playCatalogTrack(tracks[0], album); },
+  });
+}
+async function playCatalogTrack(track, album, shuffle) {
+  if (!track) return;
+  const al = album || catalogAlbum(track.album_key);
+  // URI альбома нужен, чтобы в очередь плеера встал весь альбом; без имени
+  // устройства надёжнее общий список песен, чем несуществующий альбом.
+  const uri = (al && al.device) ? ("2#1@[05]" + al.device) : "1#1@[01]";
+  if (shuffle) await control("mode", 4);
+  await play({ uri, uuid: track.uuid });
+}
+function catalogTrackRow(track, i, album) {
+  const li = document.createElement("li"), b = document.createElement("button");
+  b.className = "row";
+  b.dataset.uuid = track.uuid;
+  b.dataset.index = i + 1;
+  b.innerHTML = '<span class="idx"></span>' +
+    '<span class="thumb" style="' + artStyle(track.name) + '"></span>' +
+    '<span class="meta"><b></b><span></span></span>' +
+    '<span class="rowplay"><svg><use href="#i-play"/></svg></span>';
+  b.querySelector(".idx").textContent = i + 1;
+  const thumb = b.querySelector(".thumb");
+  thumb.textContent = (track.name || "♪").trim().charAt(0).toUpperCase();
+  const cover = albumCover(album);
+  if (cover) {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.dataset.src = coverApi(cover);
+    thumb.prepend(img);
+    applyCover(img);
+  }
+  b.querySelector(".meta b").textContent = track.name;
+  b.querySelector(".meta span").textContent = track.artist || album.artist || "";
+  b.onclick = () => playCatalogTrack(track, album);
+  li.append(b);
+  return li;
+}
+
+function renderCatalogView(v) {
+  const grid = $("grid"), rows = $("rows"), acts = $("view-actions");
+  grid.replaceChildren(); rows.replaceChildren(); acts.replaceChildren();
+  $("more").hidden = true;
+  if (!catalog) {
+    $("view-count").textContent = "";
+    rows.replaceChildren(...[emptyRow("Загрузка каталога…")]);
+    return;
+  }
+  if (v.view === "artists") {
+    $("view-count").textContent = catalog.artists.length + " " +
+      plural(catalog.artists.length, "артист", "артиста", "артистов") +
+      " · " + catalog.songs + " " + plural(catalog.songs, "трек", "трека", "треков");
+    for (const artist of catalog.artists) grid.append(catalogArtistCard(artist));
+    return;
+  }
+  if (v.view === "albums") {
+    $("view-count").textContent = catalog.albums.length + " " +
+      plural(catalog.albums.length, "альбом", "альбома", "альбомов") +
+      " · " + catalog.songs + " " + plural(catalog.songs, "трек", "трека", "треков");
+    for (const album of catalog.albums) grid.append(catalogAlbumCard(album));
+    return;
+  }
+  if (v.view === "catalog-artist") {
+    const artist = catalogArtist(v.artistKey);
+    if (!artist) { rows.replaceChildren(...[emptyRow("Артист не найден")]); return; }
+    const albums = catalog.albums.filter((a) => a.artist_key === v.artistKey);
+    const tracks = catalog.tracks.filter((t) => t.artist_key === v.artistKey);
+    $("view-count").textContent = artist.tracks + " " +
+      plural(artist.tracks, "трек", "трека", "треков") + " · " + albums.length + " " +
+      plural(albums.length, "альбом", "альбома", "альбомов");
+    acts.append(actBtn("Слушать", () => { if (tracks[0]) playCatalogTrack(tracks[0]); }));
+    acts.append(actBtn("Вперемешку", () => { if (tracks[0]) playCatalogTrack(tracks[0], null, true); }, true));
+    for (const album of albums) grid.append(catalogAlbumCard(album, true));
+    return;
+  }
+  if (v.view === "catalog-album") {
+    const album = catalogAlbum(v.albumKey);
+    if (!album) { rows.replaceChildren(...[emptyRow("Альбом не найден")]); return; }
+    const tracks = catalogAlbumTracks(v.albumKey);
+    $("view-count").textContent = tracks.length + " " +
+      plural(tracks.length, "трек", "трека", "треков") + " · " + album.artist;
+    acts.append(actBtn("Слушать", () => { if (tracks[0]) playCatalogTrack(tracks[0], album); }));
+    acts.append(actBtn("Вперемешку", () => { if (tracks[0]) playCatalogTrack(tracks[0], album, true); }, true));
+    tracks.forEach((track, i) => rows.append(catalogTrackRow(track, i, album)));
+    if (!tracks.length) rows.append(emptyRow("Список пуст"));
+  }
+}
+
+async function openTrackTarget(e) {
+  if (e) e.stopPropagation();
+  const m = S.meta || {};
+  setOverlay(false);
+  let data = null;
+  if (!catalog) toast("Ищу трек в каталоге…");
+  try { data = await ensureCatalog(); } catch (err) { toast(err.message); }
+  if (data) {
+    const track = S.uuid ? data.tracks.find((t) => t.uuid === S.uuid) : null;
+    if (track) {
+      const album = catalogAlbum(track.album_key);
+      if (album && album.folder) return openCatalogAlbum(album);
+      const artist = catalogArtist(track.artist_key);
+      if (artist) return openCatalogArtist(artist);
+    }
+    const album = findCatalogAlbumByName(m.album);
+    if (album) return openCatalogAlbum(album);
+    const artist = findCatalogArtistByName(m.artist);
+    if (artist) return openCatalogArtist(artist);
+  }
+  if (m.album) push("2#1@[05]" + m.album, m.album);
+  else if (m.artist) push("3#0@[03]" + m.artist + "@[05]", m.artist);
+}
+async function openTrackArtist(e) {
+  if (e) e.stopPropagation();
+  const m = S.meta || {};
+  setOverlay(false);
+  let data = null;
+  if (!catalog) toast("Ищу артиста в каталоге…");
+  try { data = await ensureCatalog(); } catch (err) { toast(err.message); }
+  if (data) {
+    const track = S.uuid ? data.tracks.find((t) => t.uuid === S.uuid) : null;
+    let artist = track ? catalogArtist(track.artist_key) : null;
+    if (!artist) artist = findCatalogArtistByName(m.artist);
+    if (artist) return openCatalogArtist(artist);
+  }
+  if (m.artist) push("3#0@[03]" + m.artist + "@[05]", m.artist);
+}
+
 const catOf = (uri) => uri.slice(5, 7);
 const isFiles = (uri) => catOf(uri) === "06";
 const isAudioFile = (it) => it.data === 80 || it.data === 81;
 
+/* папка/диск в «Файлах»: полный URI собирается из <path> элемента, а не из uuid */
+function fileChildUri(baseUri, it) {
+  if (baseUri === ROOT_FILES) return ROOT_FILES + it.name;
+  const m = /<path>(.*?)<cue_id>/.exec(String(it.uuid || ""));
+  let path = (m ? m[1] : String(it.uuid || "")).replace(/\*$/, "");
+  path = path.replace(/\//g, "\\")
+             .replace(/^([A-Za-z]):[\\/]*/, "$1\\")
+             .replace(/^\\+/, "");
+  if (path && !path.endsWith("\\")) path += "\\";
+  return ROOT_FILES + path;
+}
+
 function childUri(uri, it) {
-  if (isFiles(uri)) return "2#0@[06]" + (uri === ROOT_FILES ? it.name : it.uuid);
+  if (isFiles(uri)) return fileChildUri(uri, it);
   const m = /^3#0@\[07\](.*)@\[(\d\d)\]$/.exec(uri);
   if (m) {
     const p = { "05": "2#1@[05]", "03": "3#0@[03]", "04": "3#0@[04]" }[m[2]];
@@ -1221,6 +1531,7 @@ function renderView(loading) {
   });
 
   $("view-title").textContent = v.title;
+  if (v.view) { renderCatalogView(v); markPlaying(); return; }
   $("view-count").textContent = v.size == null ? "" :
     v.size + " " + (v.kind === "songs" ? plural(v.size, "трек", "трека", "треков")
                                        : plural(v.size, "элемент", "элемента", "элементов"));
@@ -1354,14 +1665,14 @@ function fileRow(v, it) {
     const [tot, free] = String(it.uuid).split("-");
     b.querySelector(".meta span").textContent =
       (tot && free) ? ("Свободно " + free + " ГБ из " + tot) : "";
-    b.onclick = () => push("2#0@[06]" + it.name, it.name);
+    b.onclick = () => push(fileChildUri(v.uri, it), it.name);
   } else if (isAudioFile(it)) {
     b.querySelector(".meta span").textContent = ext(it.uuid);
     if (/\.cue$/i.test(it.uuid)) b.onclick = () => openTracks(v.uri.slice(8), it);
     else b.onclick = () => play({ uri: v.uri, uuid: it.uuid });
   } else {
     b.querySelector(".meta span").textContent = "Папка";
-    b.onclick = () => push("2#0@[06]" + it.uuid, it.name);
+    b.onclick = () => push(fileChildUri(v.uri, it), it.name);
   }
   li.append(b);
   return li;

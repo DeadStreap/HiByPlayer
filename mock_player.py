@@ -64,10 +64,11 @@ PLAYLISTS = {"Для вечера": ["u1", "u2", "u6"], "Утро": ["u8", "u10"
 FAVOURITES = ["u1", "u10"]
 RECENT = ["u10", "u6"]
 
-# «Файловая система»: путь → список (имя, это_каталог)
+# «Файловая система»: путь → список (имя, это_каталог). Пути как у R1:
+# диск «a», вложенная папка «a\Джаз».
 FS = {
-    "/storage/sd_0": [("Джаз", True), ("Blue Train.flac", False), ("Live at the Village.cue", False)],
-    "/storage/sd_0/Джаз": [("Chet Baker Sings.flac", False), ("Kind of Blue.flac", False)],
+    "a": [("Джаз", True), ("Blue Train.flac", False), ("Live at the Village.cue", False)],
+    "a\\Джаз": [("Chet Baker Sings.flac", False), ("Kind of Blue.flac", False)],
 }
 CUE_TRACKS = [("Live at the Village Pt. 1", "cue_t1", 1), ("Live at the Village Pt. 2", "cue_t2", 2)]
 
@@ -141,9 +142,10 @@ def resolve(uri):
         return "songs", songs_rows([BY_UUID[u] for u in RECENT if u in BY_UUID])
     if cat == "06":                                                 # файлы
         if name == "\\":                                            # корень: накопители
-            return "lists", [["/storage/sd_0", "32-8", 1, 0], ["/storage/sd_1", "8-2", 2, 0]]
-        entries = FS.get(name, [])
-        rows = [[n, name + "/" + n, i + 1, 0 if d else 80]
+            return "lists", [["a", "32-8", 1, 0], ["b", "8-2", 2, 0]]
+        key = name.lstrip("\\").rstrip("\\").replace("/", "\\")
+        entries = FS.get(key, [])
+        rows = [[n, key + "/" + n, i + 1, 0 if d else 80]
                 for i, (n, d) in enumerate(entries)]
         return "lists", rows
     if cat == "07":                                                 # поиск

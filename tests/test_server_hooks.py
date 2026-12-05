@@ -175,5 +175,45 @@ class StatusTests(unittest.TestCase):
         self.assertNotIn("meta", changes)
 
 
+class CatalogTests(unittest.TestCase):
+    @staticmethod
+    def song(path, name, artist="tag artist"):
+        return {"name": name, "artist": artist,
+                "uuid": "<path>%s<cue_id>-1<name>%s" % (path, name)}
+
+    def test_groups_by_folders_and_strips_year(self):
+        songs = [
+            self.song(r"a:\BOOKER\(2020) - X\02 - Two.flac", "Two", "BOOKER, Metox"),
+            self.song(r"a:\BOOKER\(2020) - X\01 - One.flac", "One", "BOOKER"),
+            self.song(r"a:\BOOKER\Loose.flac", "Loose"),
+            self.song(r"a:\Metox\Album\Solo.flac", "Solo", "Metox"),
+        ]
+        data = server.build_catalog_index(songs, ["X", "Album"])
+        self.assertEqual(data["songs"], 4)
+        self.assertEqual([a["name"] for a in data["artists"]], ["BOOKER", "Metox"])
+        booker = next(a for a in data["artists"] if a["name"] == "BOOKER")
+        self.assertEqual(booker["tracks"], 3)
+        self.assertEqual(booker["albums"], 2)
+        self.assertEqual(booker["cover_album"], "X")   # первый настоящий альбом
+        album = next(a for a in data["albums"] if a["name"] == "X")
+        self.assertEqual(album["key"], "booker\x1f" + "x")
+        self.assertEqual(album["year"], 2020)
+        self.assertEqual(album["tracks"], 2)
+        self.assertEqual(album["device"], "X")
+        self.assertEqual(album["cover_album"], "X")
+        # «BOOKER, Metox» из тегов не стал отдельным артистом
+        self.assertNotIn("BOOKER, Metox", [a["name"] for a in data["artists"]])
+
+    def test_album_names_merge_case_insensitively(self):
+        songs = [
+            self.song(r"a:\Artist\Album\1.flac", "1"),
+            self.song(r"a:\artist\album\2.flac", "2"),
+        ]
+        data = server.build_catalog_index(songs)
+        self.assertEqual(len(data["artists"]), 1)
+        self.assertEqual(len(data["albums"]), 1)
+        self.assertEqual(data["albums"][0]["tracks"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
