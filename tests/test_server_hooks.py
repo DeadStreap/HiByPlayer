@@ -175,6 +175,55 @@ class StatusTests(unittest.TestCase):
         self.assertNotIn("meta", changes)
 
 
+class FavouriteTests(unittest.TestCase):
+    def make_player(self):
+        player = server.Player(server.Hub())
+        calls = []
+
+        class Link:
+            def add_to_playlist(self, source, playlist, uuids):
+                calls.append(("add", source, playlist, list(uuids)))
+                return [1]
+
+            def remove_from_playlist(self, playlist, uuids):
+                calls.append(("remove", playlist, list(uuids)))
+                return [1]
+
+            def list_size(self, uri):
+                return 5
+
+            def list_page(self, uri, start, end):
+                return [{"uuid": "u%d" % i} for i in range(start, end + 1)]
+
+            def call(self, act, wait=3.0, with_sig=False):
+                return ([0], "i") if with_sig else [0]
+
+        player.link = Link()
+        return player, calls
+
+    def test_string_array_encoding(self):
+        sig, body = server.encode_args([("a(s)", ["a", "b"])])
+        self.assertEqual(sig, "a(s)")
+        self.assertEqual(server.decode_args(sig, body), [["a", "b"]])
+
+    def test_add_favourite_uses_all_songs_list(self):
+        player, calls = self.make_player()
+
+        r = player.set_favourite("u1", True)
+
+        self.assertTrue(r["ok"])
+        self.assertEqual(calls[0],
+                         ("add", server.URI_ALL_SONGS, server.URI_FAVOURITES, ["u1"]))
+
+    def test_remove_favourite(self):
+        player, calls = self.make_player()
+
+        r = player.set_favourite("u1", False)
+
+        self.assertTrue(r["ok"])
+        self.assertEqual(calls[0], ("remove", server.URI_FAVOURITES, ["u1"]))
+
+
 class CatalogTests(unittest.TestCase):
     @staticmethod
     def song(path, name, artist="tag artist"):

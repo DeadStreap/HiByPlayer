@@ -297,6 +297,40 @@ class MockPlayer:
             if act == 0x120A:                                        # PlayTrackUuid (CUE)
                 self.start(inputs[0], inputs[2])
                 return [frag("i", 0)]
+            if act == 0x120B:                                        # AddToPlaylist
+                target, uuids = inputs[1], inputs[2]
+                if target.startswith("1#1@[08]"):                    # избранное
+                    added = 0
+                    for u in uuids:
+                        if u in BY_UUID and u not in FAVOURITES:
+                            FAVOURITES.append(u)
+                            added += 1
+                    return [frag("i", added)]
+                name = target[8:] if target.startswith("2#1@[02]") else target
+                lst = PLAYLISTS.setdefault(name, [])
+                added = 0
+                for u in uuids:
+                    if u in BY_UUID and u not in lst:
+                        lst.append(u)
+                        added += 1
+                return [frag("i", added)]
+            if act == 0x120C:                                        # RemoveFromPlaylist
+                target, uuids = inputs[0], inputs[1]
+                if target.startswith("1#1@[08]"):                    # избранное
+                    removed = 0
+                    for u in uuids:
+                        if u in FAVOURITES:
+                            FAVOURITES.remove(u)
+                            removed += 1
+                    return [frag("i", removed)]
+                name = target[8:] if target.startswith("2#1@[02]") else target
+                lst = PLAYLISTS.get(name, [])
+                removed = 0
+                for u in uuids:
+                    if u in lst:
+                        lst.remove(u)
+                        removed += 1
+                return [frag("i", removed)]
             if act == 0x1211:                                        # SetCoverSize
                 return [frag("i", 0)]
         if action // 0x10000 == SVC_MEDIA_LIST:

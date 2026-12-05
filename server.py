@@ -31,6 +31,8 @@ API (JSON, если не указано иное):
   POST /api/control    {"cmd": "...", "value": N}  play|pause|toggle|stop|
                            next|prev|volume|seek|mode|refresh
   POST /api/play       {"uri","uuid"} | {"uri","index"} | {"dir","file","track"}
+  GET  /api/favorites[?refresh=1]  uuid треков в «Избранном» плеера
+  POST /api/favorite   {"uuid": "...", "value": true|false}
 """
 import hashlib
 import json
@@ -98,6 +100,8 @@ A_NEXT = aid(SVC_MEDIA_CTRL, 0x1206)
 A_SET_PROGRESS = aid(SVC_MEDIA_CTRL, 0x1207)    # u мс
 A_SET_COVER_SIZE = aid(SVC_MEDIA_CTRL, 0x1211)  # q w, q h
 A_PLAY_TRACK_UUID = aid(SVC_MEDIA_CTRL, 0x120A)  # s dir, s file, s track
+A_ADD_TO_PLAYLIST = aid(SVC_MEDIA_CTRL, 0x120B)  # s источник, s плейлист, a(s) uuid, i число
+A_REMOVE_FROM_PLAYLIST = aid(SVC_MEDIA_CTRL, 0x120C)  # s плейлист, a(s) uuid, i число
 
 A_LIST_SIZE = aid(SVC_MEDIA_LIST, 0x1301)       # s uri → размер в поле error_code
 A_LIST_ITEMS = aid(SVC_MEDIA_LIST, 0x1302)      # s uri, u start, u end (вкл.)
@@ -404,6 +408,11 @@ def encode_args(pairs):
         elif t == "ay":
             raw = bytes(v)
             body += struct.pack("<I", len(raw)) + raw
+        elif t == "a(s)":
+            body += struct.pack("<I", len(v))
+            for item in v:
+                raw = str(item).encode("utf-8") + b"\0"
+                body += struct.pack("<I", len(raw)) + raw
         elif t.startswith("a") and len(t) == 2 and t[1] in _FIXED:
             body += struct.pack("<I", len(v))
             for e in v:
@@ -457,7 +466,7 @@ def decode_args(sig, body):
             rows = []
             for _ in range(n):
                 rows.append([one(f) for f in fields])
-            return rows
+            return [row[0] for row in rows] if len(fields) == 1 else rows
         if t.startswith("a"):
             (n,) = struct.unpack_from("<I", body, off)
             off += 4
@@ -669,6 +678,22 @@ class Link:
     def play_track_uuid(self, dir_uri, file_path, track_uuid):
         return self.call(A_PLAY_TRACK_UUID,
                          [("s", dir_uri), ("s", file_path), ("s", track_uuid)], wait=15)
+
+    def add_to_playlist(self, source_uri, playlist_uri, uuids):
+        """Добавить треки в плейлист. source_uri — список, в котором они лежат."""
+        uuids = [str(u) for u in uuids if u]
+        if not uuids:
+            return [0]
+        return self.call(A_ADD_TO_PLAYLIST,
+                         [("s", source_uri), ("s", playlist_uri),
+                          ("a(s)", uuids), ("i", len(uuids))], wait=20)
+
+    def remove_from_playlist(self, playlist_uri, uuids):
+        uuids = [str(u) for u in uuids if u]
+        if not uuids:
+            return [0]
+        return self.call(A_REMOVE_FROM_PLAYLIST,
+                         [("s", playlist_uri), ("a(s)", uuids), ("i", len(uuids))], wait=20)
 
     def close(self):
         try:
@@ -1140,6 +1165,7 @@ class Player:
         self.host = default_host or None
         self.want_connected = bool(default_host)
         self.cover = None
+        self.fav_cache = None        # {"uuids": [...], "at": time}
         self.state = blank_state()
         self.auto_reconnect = auto_reconnect
         self.verbose = verbose
@@ -1173,6 +1199,7 @@ class Player:
     def disconnect(self):
         with self.lock:
             self.want_connected = False
+            self.fav_cache = None
             self._drop_link()
         self._update(connected=False, connecting=False, error=None)
 
@@ -1231,6 +1258,7 @@ class Player:
                 return False
             self.link = link
             self.cover = None
+            self.fav_cache = None
             self.state = blank_state()
             self.state["host"] = host
         log("подключено:", host)
@@ -1479,6 +1507,58 @@ class Player:
         self.request_status(link, cover=True)
         return {"ok": r[0] >= 0, "code": r[0]}
 
+    # --- избранное: штатный плейлист плеера 1#1@[08]
+    def favourites(self, force=False):
+        """UUID всех треков в «Избранном» плеера (короткий кеш)."""
+        link = self.require()
+        with self.lock:
+            cache = self.fav_cache
+            if not force and cache and time.time() - cache["at"] < 15:
+                return list(cache["uuids"])
+        size = link.list_size(URI_FAVOURITES)
+        uuids = []
+        start = 0
+        while start < max(size, 0):
+            page = link.list_page(URI_FAVOURITES, start, min(start + 29, size - 1))
+            uuids += [it["uuid"] for it in page if it.get("uuid")]
+            start += 30
+        with self.lock:
+            self.fav_cache = {"uuids": uuids, "at": time.time()}
+        return uuids
+
+    def set_favourite(self, uuid, value):
+        """Добавить/убрать трек в «Избранном» на самом плеере."""
+        uuid = str(uuid or "").strip()
+        if not uuid:
+            raise ValueError("нужен uuid")
+        link = self.require()
+        if value:
+            r = link.add_to_playlist(URI_ALL_SONGS, URI_FAVOURITES, [uuid])
+        else:
+            r = link.remove_from_playlist(URI_FAVOURITES, [uuid])
+        ok = bool(r) and r[0] >= 0
+        with self.lock:
+            cache = self.fav_cache
+            uuids = list(cache["uuids"]) if cache else None
+            if ok and uuids is not None:
+                if value and uuid not in uuids:
+                    uuids.append(uuid)
+                elif not value:
+                    uuids = [u for u in uuids if u != uuid]
+                self.fav_cache = {"uuids": uuids, "at": time.time()}
+            elif ok:
+                self.fav_cache = None
+        if ok:
+            threading.Timer(1.0, self._sync_favourites).start()
+        return {"ok": ok, "code": r[0] if r else -1,
+                "uuids": self.favourites()}
+
+    def _sync_favourites(self):
+        try:
+            self.favourites(force=True)
+        except Exception as e:
+            log("избранное не обновилось:", e)
+
 
 # ---------------------------------------------------------------------- HTTP
 STATIC = Path(os.environ.get("HIBY_STATIC") or str(Path(__file__).resolve().parent))
@@ -1584,6 +1664,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/meta": self._meta,
             "/api/tracks": self._tracks,
             "/api/catalog": self._catalog,
+            "/api/favorites": self._favorites,
         })
 
     def _static(self, name):
@@ -1672,6 +1753,13 @@ class Handler(BaseHTTPRequestHandler):
     def _catalog(self, q):
         self._send(200, catalog_index(force=bool(q.get("refresh"))))
 
+    def _favorites(self, q):
+        try:
+            uuids = PLAYER.favourites(force=bool(q.get("refresh")))
+            self._send(200, {"uuids": uuids, "count": len(uuids)})
+        except TimeoutError:
+            self._send(200, {"uuids": [], "count": 0, "error": "плеер не ответил"})
+
     # --- POST
     def do_POST(self):
         self._route({
@@ -1679,6 +1767,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/disconnect": lambda q: (PLAYER.disconnect(), self._send(200, {"ok": True})),
             "/api/control": self._control,
             "/api/play": self._play,
+            "/api/favorite": self._favorite,
         })
 
     def _connect(self, q):
@@ -1694,6 +1783,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _play(self, q):
         self._send(200, PLAYER.play(self._json_body()))
+
+    def _favorite(self, q):
+        b = self._json_body()
+        if b.get("value") is None:
+            raise ValueError("нужен value")
+        self._send(200, PLAYER.set_favourite(b.get("uuid"), bool(b["value"])))
 
 
 def make_server(port=None, bind=None):
