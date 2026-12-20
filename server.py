@@ -377,6 +377,10 @@ def queue_items_from_uri(uri):
         raise ValueError("это список списков, а не треки")
     link = PLAYER.require()
     size = max(int(link.list_size(uri) or 0), 0)
+    # Список треков альбома несёт имя альбома в самом URI: благодаря этому
+    # строки очереди ищут обложку альбома (и получают новую с плеера), а не
+    # только свою обложку трека.
+    album = clean_text(uri[8:]) if uri.startswith("2#1@[05]") else ""
     items = []
     for start in range(0, size, 30):
         page = link.list_page(uri, start, min(start + 29, size - 1))
@@ -385,6 +389,7 @@ def queue_items_from_uri(uri):
                 items.append({"uri": uri, "uuid": item["uuid"],
                               "name": item.get("name") or "",
                               "artist": item.get("artist") or "",
+                              "album": album,
                               "duration": item.get("duration") or 0})
     return items
 
@@ -857,18 +862,113 @@ class CoverStore:
         self.mem = {}                     # key → bytes | None (включая промахи)
         self.inflight = {}                # key → Event (дедупликация параллельных)
         self.hints = {}                   # альбом → артист (из метаданных играющих)
+        self.song_hints = {}              # трек → артист (из метаданных играющих)
         self.honest = set()               # ключи, для которых уже пришла обложка с плеера
         self.dir_index = None             # ленивый индекс HIBY_LOCAL_MUSIC_DIR
         self.gap_lock = threading.Lock()
         self._last_http = 0.0
 
+    # --- ключи, подсказки и алиасы
+    _ARTIST_SPLIT_RE = re.compile(
+        r"\s*(?:,|&|/|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b)\s*",
+        re.I)
+
+    @staticmethod
+    def _album_hint_key(album):
+        return " ".join(sorted(_norm_tokens(album)))
+
+    @classmethod
+    def _album_variants(cls, album):
+        """Название альбома и его вариант без года/скобок папки."""
+        album = clean_text(album)
+        if not album:
+            return []
+        variants = [album]
+        display = album_display(album)
+        if display and display != album:
+            variants.append(display)
+        return variants
+
+    @classmethod
+    def _album_keys(cls, album, artist, include_empty=False):
+        keys = []
+        for label in cls._album_variants(album):
+            for key in cls._keys_for(label, artist, include_empty):
+                if key not in keys:
+                    keys.append(key)
+        return keys
+
+    @staticmethod
+    def _song_hint_key(name):
+        return " ".join(sorted(_norm_tokens(name)))
+
+    @classmethod
+    def _artist_variants(cls, artist):
+        """Варианты написания артиста: полный и основные участники.
+
+        Теги плеера могут содержать «BOOKER, Metox» или «A feat. B», а папка
+        каталога — только основного артиста. Обложка должна находиться по
+        обоим ключам, но без подстановки чужого исполнителя.
+        """
+        artist = clean_text(artist)
+        if not artist:
+            return [""]
+        variants = [artist]
+        for part in cls._ARTIST_SPLIT_RE.split(artist):
+            part = clean_text(part)
+            if part and part not in variants:
+                variants.append(part)
+        return variants
+
+    @classmethod
+    def _keys_for(cls, label, artist, include_empty=False):
+        keys = []
+        for variant in cls._artist_variants(artist):
+            key = cls.key_of(label, variant)
+            if key not in keys:
+                keys.append(key)
+        if include_empty:
+            key = cls.key_of(label, "")
+            if key not in keys:
+                keys.append(key)
+        return keys
+
+    def _hint(self, album):
+        with self.lock:
+            for label in self._album_variants(album):
+                artist = self.hints.get(self._album_hint_key(label))
+                if artist:
+                    return artist
+            return None
+
+    def _song_hint(self, name):
+        with self.lock:
+            return self.song_hints.get(self._song_hint_key(name))
+
     # --- открытый интерфейс
     def get(self, album, artist=None):
         if not album:
             return None
-        artist = artist or self._hint(album) or self._player_artist(album) or ""
-        return self._through(self.key_of(album, artist),
-                             lambda: self._resolve_album(album, artist))
+        hint = self._hint(album)
+        artist = clean_text(artist) if artist else ""
+        if not artist:
+            artist = hint or self._player_artist(album) or ""
+            hint = hint or self._hint(album)
+        keys = []
+        if hint:                          # подсказка от плеера — самый точный ключ
+            for key in self._album_keys(album, hint):
+                if key not in keys:
+                    keys.append(key)
+        for key in self._album_keys(album, artist):
+            if key not in keys:
+                keys.append(key)
+        if not artist:                    # без артиста — только пустой алиас
+            for key in self._album_keys(album, "", include_empty=True):
+                if key not in keys:
+                    keys.append(key)
+        query_artist = hint or artist
+        return self._through(keys,
+                             lambda: self._resolve_album(album, query_artist))
 
     def _player_artist(self, album):
         """Артист альбома — от плеера: в списках альбомов протокол артиста не
@@ -890,23 +990,75 @@ class CoverStore:
     def get_song(self, name, artist=None):
         if not name:
             return None
-        artist = artist or ""
-        return self._through(self.key_of("\x02song:" + name, artist),
-                             lambda: self._resolve_song(name, artist))
+        hint = self._song_hint(name)
+        artist = clean_text(artist) if artist else ""
+        label = "\x02song:" + name
+        keys = []
+        if hint:
+            for key in self._keys_for(label, hint):
+                if key not in keys:
+                    keys.append(key)
+        for key in self._keys_for(label, artist):
+            if key not in keys:
+                keys.append(key)
+        if not hint and not artist:
+            for key in self._keys_for(label, "", include_empty=True):
+                if key not in keys:
+                    keys.append(key)
+        query_artist = hint or artist
+        return self._through(keys,
+                             lambda: self._resolve_song(name, query_artist))
 
     def learn(self, album, artist):
         """Запоминаем «альбом → артист» из тегов играющих треков: списки альбомов
-        протоколом передаются без артиста, а подсказка резко улучшает поиск."""
+        протоколом передаются без артиста, а подсказка резко улучшает поиск.
+        Более свежие теги плеера важнее прежней догадки."""
+        album, artist = clean_text(album), clean_text(artist)
         if album and artist:
             with self.lock:
-                self.hints.setdefault(" ".join(sorted(_norm_tokens(album))), artist)
+                for label in self._album_variants(album):
+                    self.hints[self._album_hint_key(label)] = artist
 
-    def save_player_cover(self, data, meta):
+    def learn_song(self, name, artist):
+        name, artist = clean_text(name), clean_text(artist)
+        if name and artist:
+            with self.lock:
+                self.song_hints[self._song_hint_key(name)] = artist
+
+    @staticmethod
+    def _catalog_album_for(uuid):
+        """Альбом и его треки из уже загруженного каталога (без запросов к плееру)."""
+        if not uuid:
+            return None, []
+        try:
+            with CATALOG_LOCK:
+                data = CATALOG.get("data")
+        except NameError:
+            data = None
+        if not data:
+            return None, []
+        track = next((t for t in data.get("tracks") or []
+                      if t.get("uuid") == uuid), None)
+        if not track:
+            return None, []
+        album_key = track.get("album_key")
+        album = next((a for a in data.get("albums") or []
+                      if a.get("key") == album_key), None)
+        if not album:
+            return None, []
+        tracks = [t for t in data.get("tracks") or []
+                  if t.get("album_key") == album_key]
+        return album, tracks
+
+    def save_player_cover(self, data, meta, uuid=""):
         """Обложка играющего трека от плеера — самый честный источник.
 
         Кладём её в кеш поверх прежней (в том числе найденной во внешнем
         каталоге), чтобы постепенно вся медиатека получила настоящие обложки.
-        Ключи — альбом и отдельно трек: списки и карточки ищут по-разному.
+        Ключи — альбом и отдельно трек, включая алиасы артиста и пустой
+        артист (чтобы находить обложку из каталога/после перезапуска).
+        Дополнительно пишем альбом из пути файла и общую обложку loose-группы
+        артиста, чтобы карточка/строки обновлялись при игре любого её трека.
         """
         if not COVERS_ON or not data or len(data) < 64:
             return
@@ -918,22 +1070,89 @@ class CoverStore:
         artist = clean_text(meta.get("artist"))
         title = clean_text(meta.get("title"))
         keys = []
+
+        def add_keys(new_keys):
+            for key in new_keys:
+                if key and key not in keys:
+                    keys.append(key)
+
         if album:
-            keys.append(self.key_of(album, artist))
-            if artist:
-                self.learn(album, artist)   # заодно уточняем поиск по альбому
+            add_keys(self._album_keys(album, artist, include_empty=True))
         if title:
-            keys.append(self.key_of("\x02song:" + title, artist))
+            add_keys(self._keys_for("\x02song:" + title, artist,
+                                    include_empty=True))
+
+        parts = song_path_parts(uuid) if uuid else []
+        path_artist = parts[0] if len(parts) >= 2 else ""
+        path_album = parts[1] if len(parts) >= 3 else ""
+        if path_album:
+            add_keys(self._album_keys(path_album, path_artist,
+                                      include_empty=True))
+
+        cat_album, cat_tracks = self._catalog_album_for(uuid)
+        if len(parts) == 2:
+            loose = True
+        elif len(parts) >= 3:
+            loose = False
+        elif not album:
+            loose = True
+        elif cat_album is not None:
+            loose = not cat_album.get("folder")
+        else:
+            loose = False
+        if cat_album is not None:
+            cat_artist = clean_text(cat_album.get("artist"))
+            if not loose:
+                # Название альбома в каталоге/списке устройства может
+                # отличаться от тега (год в папке, имя устройства) — пишем
+                # все варианты, чтобы карточка и страница альбома обновились.
+                for label in (cat_album.get("folder"), cat_album.get("name"),
+                              cat_album.get("device")):
+                    label = clean_text(label)
+                    if label:
+                        add_keys(self._album_keys(label, cat_artist,
+                                                  include_empty=True))
+            # Обложка альбома относится ко всем его трекам: обновляем и их
+            # song-ключи, чтобы строки «Все песни»/плейлистов/поиска не
+            # показывали старую картинку после смены обложки с плеера.
+            for tr in cat_tracks:
+                tr_name = clean_text(tr.get("name"))
+                tr_artist = (clean_text(tr.get("artist")) or cat_artist
+                             or artist or path_artist)
+                if tr_name:
+                    add_keys(self._keys_for("\x02song:" + tr_name,
+                                            tr_artist, include_empty=True))
+
+        if loose:
+            group_artist = ((cat_album or {}).get("artist") or artist
+                            or path_artist)
+            for who in (artist, path_artist, group_artist):
+                if who:
+                    add_keys(self._album_keys(LOOSE_ALBUM, who,
+                                              include_empty=True))
+            cover_song = clean_text((cat_album or {}).get("cover_song"))
+            if cover_song:
+                for who in (artist, group_artist, path_artist):
+                    if who:
+                        add_keys(self._keys_for("\x02song:" + cover_song, who,
+                                                include_empty=True))
+
         if not keys:
             return
+        if album and artist:
+            self.learn(album, artist)      # заодно уточняем поиск по альбому
+        if title and artist:
+            self.learn_song(title, artist)
         with self.lock:
-            if all(self.mem.get(key) == data for key in keys):
+            if all(key in self.honest and self.mem.get(key) == data
+                   for key in keys):
                 return                    # эта обложка уже в кеше
             for key in keys:
                 self.honest.add(key)
                 self.mem[key] = data
-        for key in keys:
-            self._write(key, data)
+                # Под тем же lock: честное не перезапишут. force=True нужен,
+                # чтобы обновить уже помеченную honest-обложку новой с плеера.
+                self._write(key, data, force=True)
 
     # --- ключи и кеш
     @staticmethod
@@ -942,50 +1161,84 @@ class CoverStore:
         r = " ".join(sorted(_norm_tokens(artist)))
         return hashlib.sha1((r + "\x1f" + a).encode("utf-8")).hexdigest()
 
-    def _hint(self, album):
+    def _through(self, keys, resolve_fn):
+        if isinstance(keys, str):
+            keys = [keys]
+        keys = list(dict.fromkeys(k for k in keys if k))
+        if not keys:
+            return None
         with self.lock:
-            return self.hints.get(" ".join(sorted(_norm_tokens(album))))
-
-    def _through(self, key, resolve_fn):
-        with self.lock:
-            if key in self.mem:
-                return self.mem[key]
-            disk = self._disk(key)
-            if disk == "miss":
-                self.mem[key] = None
-                return None
-            if disk:
-                data = self._read(disk)
-                if data:
-                    self.mem[key] = data
-                    return data
-                # пустой/чёрный файл — ищем заново и перезапишем настоящей
-            ev = self.inflight.get(key)
+            for key in keys:              # обложка с плеера главнее всего
+                if key in self.honest and self.mem.get(key):
+                    return self.mem[key]
+            for key in keys:              # уже готовая обложка важнее промаха
+                if self.mem.get(key):
+                    return self.mem[key]
+            known_miss = set()
+            for key in keys:
+                if key in self.mem and self.mem[key] is None:
+                    known_miss.add(key)
+                    continue
+                disk = self._disk(key)
+                if disk == "miss":
+                    self.mem[key] = None
+                    known_miss.add(key)
+                    continue
+                if disk:
+                    data = self._read(disk)
+                    if data:
+                        self.mem[key] = data
+                        return data
+                    # пустой/чёрный файл — ищем заново и перезапишем настоящей
+            if len(known_miss) == len(keys):
+                return None               # все алиасы уже проверяли безрезультатно
+            primary = next((k for k in keys if k not in known_miss), keys[0])
+            ev = self.inflight.get(primary)
             owner = ev is None
             if owner:
-                ev = self.inflight[key] = threading.Event()
+                ev = self.inflight[primary] = threading.Event()
         if not owner:
             ev.wait(20)                   # наш запрос уже выполняется — ждём
-            return self.mem.get(key)
+            with self.lock:
+                for key in keys:
+                    if key in self.honest and self.mem.get(key):
+                        return self.mem[key]
+                for key in keys:
+                    if key in self.mem:
+                        return self.mem[key]
+                return None
         try:
             data = resolve_fn() or None
         except Exception as e:
             # сетевой сбой: промах НЕ кешируем, следующий запрос повторит попытку
             log("обложка не найдена:", e)
             with self.lock:
-                self.mem[key] = None
-                ev = self.inflight.pop(key)
+                self.inflight.pop(primary, None)
             ev.set()
             return None
         with self.lock:
-            if key in self.honest:       # пока искали, пришла обложка с плеера
-                data = self.mem.get(key)
-            else:
-                self.mem[key] = data
-            ev = self.inflight.pop(key)
-        self._write(key, data)            # None → файл .miss: каталог не нашёл такой альбом
-        ev.set()
-        return data
+            try:
+                # Пока искали, с плеера могла прийти честная обложка: она
+                # главнее внешнего результата, в том числе промаха.
+                honest = next((self.mem[key] for key in keys
+                               if key in self.honest and self.mem.get(key)), None)
+                if honest:
+                    return honest
+                for key in keys:
+                    if key in self.honest:
+                        continue
+                    if self.mem.get(key):
+                        continue          # параллельно уже нашли готовую обложку
+                    # None → .miss: каталог не нашёл альбом
+                    self.mem[key] = data
+                    self._write(key, data)
+                for key in keys:
+                    if self.mem.get(key):
+                        return self.mem[key]
+                return data
+            finally:
+                self.inflight.pop(primary, None)
+                ev.set()
 
     @staticmethod
     def _disk(key):
@@ -1007,7 +1260,9 @@ class CoverStore:
         except OSError:
             return None
 
-    def _write(self, key, data):
+    def _write(self, key, data, force=False):
+        if not force and key in self.honest and self.mem.get(key) != data:
+            return                        # честную обложку внешний не трогает
         try:
             COVERS_DIR.mkdir(parents=True, exist_ok=True)
             if data:
@@ -1070,19 +1325,28 @@ class CoverStore:
 
     @staticmethod
     def _pick(cands, want_artist, want_title):
-        """cands: [(артист, название, url)] → url наиболее правдоподобного."""
+        """cands: [(артист, название, url)] → url наиболее правдоподобного.
+
+        Чужого исполнителя не подставляем: совпадение только по названию
+        допустимо лишь когда исполнитель неизвестен (пустой want_artist).
+        """
         want_a, want_t = _norm_tokens(want_artist), _norm_tokens(want_title)
         both = title_only = None
         for a, t, url in cands:
             if not url:
                 continue
-            low_a, low_t = (a or "").lower(), (t or "").lower()
-            ok_a = bool(want_a and (want_a & _norm_tokens(a) or " ".join(want_a) in low_a))
-            ok_t = bool(want_t and (want_t & _norm_tokens(t) or " ".join(want_t) in low_t))
+            low_t = (t or "").lower()
+            cand_a = _norm_tokens(a)
+            # Артист совпадает, если наборы слов совпадают или один входит в
+            # другой («A feat. B» ↔ «A»). Общего слова «artist» мало.
+            ok_a = bool(want_a and cand_a
+                        and (want_a <= cand_a or cand_a <= want_a))
+            ok_t = bool(want_t and (want_t & _norm_tokens(t)
+                                    or " ".join(want_t) in low_t))
             if ok_a and ok_t:
                 both = both or url
-            if ok_t:
-                title_only = title_only or url    # сборники: совпадение альбома важнее
+            elif ok_t and not want_a:
+                title_only = title_only or url   # исполнитель неизвестен
         return both or title_only
 
     def _itunes(self, q, title, artist, entity):
@@ -1252,6 +1516,13 @@ def _pick_meta(vals):
     return _MISSING
 
 
+def meta_identity(meta):
+    """Поля, по которым проверяем, что обложка относится к тем же тегам."""
+    if not isinstance(meta, dict):
+        return None
+    return tuple(clean_text(meta.get(key)) for key in ("title", "artist", "album"))
+
+
 def _int_or_zero(value):
     try:
         number = int(value)
@@ -1266,23 +1537,38 @@ class Queue:
     R1 не знает про список: мост хранит треки у себя и перед концом текущего
     трека отправляет плееру обычный play_uuid на следующий. Поэтому очередь
     работает с любыми источниками и не оставляет следов на устройстве.
+
+    Пока очередь активна, она — единственный источник переходов и режимов.
+    R1 на это время принудительно держится в режиме «подряд» (1), а прежний
+    режим плеера запоминается и возвращается при выходе из очереди.
     """
+
+    MODES = (1, 2, 3, 4)
+    PENDING_TIMEOUT = 8.0
 
     def __init__(self, lead_ms=QUEUE_LEAD_MS, path=None):
         self.lock = threading.RLock()
         self.items = []
         self.pos = -1                # индекс текущего трека очереди, -1 — ещё не начинали
         self.owner = False           # очередь управляет переходами
+        self.mode = 1                # 1 подряд (по кругу), 2 повтор всех, 3 повтор трека, 4 вперемешку
         self.seq = 0
         self.version = 0             # меняется при любом изменении списка/курсора
-        self.pending = None          # (uuid, время) — ждём, пока плеер переключится
+        self.pending = None          # {"id","uuid","until","from","from_id"} — ждём, пока плеер переключится
+        self.detached_uuid = None    # uuid удалённого текущего трека, который ещё доигрывает
         self.played_at = 0.0         # когда очередь сама включала трек
         self.lead_ms = lead_ms
-        self.shuffle = False         # «вперемешку» реализуется самой очередью
-        self.saved_order = None      # ids предстоящих треков в прежнем порядке
+        self.saved_order = None      # полный порядок id до включения «вперемешку»
         self.path = Path(path) if path else None
         self.dirty = False           # есть несохранённые изменения (см. flush)
         self.awaiting_confirm = False  # после загрузки ждём подтверждения трека
+        self.device_locked = False   # R1 удерживается в режиме «подряд»
+        self.device_mode = 1         # режим R1, который нужно вернуть при выходе
+        self._legacy_order = False   # старый add_random перемешал список без saved_order
+
+    @property
+    def shuffle(self):
+        return self.mode == 4
 
     def _touch(self):
         self.version += 1
@@ -1298,14 +1584,22 @@ class Queue:
                 self.dirty = False
                 return False
             data = {
-                "version": 1,
+                "version": 2,
                 "items": [dict(item) for item in self.items],
                 "pos": self.pos,
                 "owner": self.owner,
-                "shuffle": self.shuffle,
+                "mode": self.mode,
+                "shuffle": self.mode == 4,
                 "saved_order": list(self.saved_order) if self.saved_order else None,
+                "device_locked": self.device_locked,
+                "device_mode": self.device_mode,
                 "seq": self.seq,
             }
+            if not self._legacy_order:
+                # Маркер формата порядка: новый add_random сразу сохраняет
+                # исходный порядок, а старую перемешанную медиатеку чиним
+                # один раз после подключения к плееру.
+                data["order_version"] = 2
             self.dirty = False
         try:
             path = self.path
@@ -1341,6 +1635,9 @@ class Queue:
             if item_id > 0 and item_id not in seen:
                 item["id"] = item_id
                 seen.add(item_id)
+            elif item["id"] in seen:
+                continue
+            seen.add(item["id"])
             items.append(item)
         seq = max([_int_or_zero(raw.get("seq"))] + [item["id"] for item in items])
         try:
@@ -1351,29 +1648,135 @@ class Queue:
             pos = -1
         if not items:
             pos = -1
-        shuffle = bool(raw.get("shuffle")) and len(items) > 0
-        saved = raw.get("saved_order")
-        saved = [int(x) for x in saved if isinstance(x, int)] if shuffle and isinstance(saved, list) else None
+        try:
+            mode = int(raw.get("mode"))
+        except (TypeError, ValueError):
+            mode = 4 if raw.get("shuffle") else 1
+        if mode not in self.MODES:
+            mode = 1
+        saved = None
+        if items:
+            ids_in_order = [item["id"] for item in items]
+            raw_saved = raw.get("saved_order")
+            candidate = []
+            if isinstance(raw_saved, list):
+                known = set(ids_in_order)
+                for x in raw_saved:
+                    if (isinstance(x, int) and not isinstance(x, bool)
+                            and x in known and x not in candidate):
+                        candidate.append(x)
+                for x in ids_in_order:
+                    if x not in candidate:
+                        candidate.append(x)
+            else:
+                candidate = list(ids_in_order)
+            # В «вперемешку» исходный порядок храним всегда. В обычном
+            # режиме он нужен, только пока сыгранный префикс отличается от
+            # исходного (после выключения shuffle посреди круга).
+            if mode == 4 or candidate != ids_in_order:
+                saved = candidate
+        owner = bool(raw.get("owner")) and bool(items) and pos >= 0
+        if "device_locked" in raw:
+            device_locked = bool(raw.get("device_locked"))
+        else:
+            # Старый формат не помнил режим R1: пусть sync_queue_device
+            # запомнит фактический режим при первом же подключении.
+            device_locked = False
+        try:
+            device_mode = int(raw.get("device_mode") or 1)
+        except (TypeError, ValueError):
+            device_mode = 1
+        if device_mode not in self.MODES:
+            device_mode = 1
+        legacy = (
+            raw.get("order_version") != 2
+            and len(items) > 1
+            and all(item.get("uri") == URI_ALL_SONGS
+                    and not item.get("album") for item in items)
+        )
         with self.lock:
             self.items = items
             self.pos = pos
-            self.owner = bool(raw.get("owner")) and bool(items)
-            self.shuffle = shuffle
+            self.owner = owner
+            self.mode = mode
             self.saved_order = saved
             self.seq = max(self.seq, seq)
             self.version = max(_int_or_zero(raw.get("version")), 1) if items else 0
             self.dirty = False
+            self.pending = None
+            self.detached_uuid = None
+            self.played_at = 0.0
+            self.device_locked = device_locked
+            self.device_mode = device_mode
+            self._legacy_order = legacy
             # owner=true восстановлен авансом: пока плеер не подтвердит свой
-            # трек, очередь не имеет права перескакивать на следующий.
-            self.awaiting_confirm = self.owner and bool(items)
+            # именно сохранённый трек, очередь не имеет права перескакивать
+            # на следующий и не подстраивает курсор под чужой трек.
+            self.awaiting_confirm = owner and bool(items)
         return bool(items)
+
+    def needs_order_repair(self):
+        with self.lock:
+            return self._legacy_order
+
+    def repair_order_from_library(self, library_items):
+        """Вернуть канонический порядок старой очереди из «+ Случайные песни».
+
+        Старый add_random перемешивал медиатеку до добавления и не хранил
+        исходный порядок, поэтому «Подряд» оставался случайным. После
+        подключения к плееру один раз сверяем очередь с его списком всех
+        песен: если это та же медиатека, раскладываем её в порядке плеера,
+        сохраняя курсор на играющем треке.
+        """
+        with self.lock:
+            if not self._legacy_order or not self.items:
+                return False
+            rank = {}
+            for index, entry in enumerate(library_items or []):
+                uuid = str((entry or {}).get("uuid") or "").strip()
+                if uuid and uuid not in rank:
+                    rank[uuid] = index
+            if not rank:
+                return False          # плеер не отдал список — попробуем позже
+            known = [item for item in self.items if item.get("uuid") in rank]
+            if len(known) * 10 < len(self.items) * 9:
+                # Это не полная медиатека плеера (или совсем другой список) —
+                # не трогаем пользовательскую очередь и больше не проверяем.
+                self._legacy_order = False
+                return False
+            order_pos = {item["id"]: i for i, item in enumerate(self.items)}
+            canonical = sorted(
+                self.items,
+                key=lambda item: (rank.get(item.get("uuid"), len(rank)),
+                                  order_pos[item["id"]]))
+            canonical_ids = [item["id"] for item in canonical]
+            if self.mode == 4:
+                # Видимый порядок «вперемешку» не меняем, но запоминаем
+                # правильный исходный порядок для выхода в «Подряд».
+                changed = self.saved_order != canonical_ids
+                self.saved_order = canonical_ids
+            else:
+                changed = [item["id"] for item in self.items] != canonical_ids
+                if changed:
+                    current_id = (self.items[self.pos]["id"]
+                                  if 0 <= self.pos < len(self.items) else None)
+                    self.items = canonical
+                    if current_id is not None:
+                        self.pos = next(i for i, item in enumerate(self.items)
+                                        if item["id"] == current_id)
+                    self.saved_order = None
+            self._legacy_order = False
+            if changed:
+                self.version += 1
+            self.dirty = True
+            return changed
 
     def snapshot(self):
         """Компактное состояние для общего /api/state: без списка треков."""
         with self.lock:
             return {"pos": self.pos, "owner": self.owner,
                     "count": len(self.items), "version": self.version,
-                    "shuffle": self.shuffle}
+                    "mode": self.mode, "shuffle": self.mode == 4}
 
     def full(self):
         """Полное состояние для страницы очереди и ответов /api/queue."""
@@ -1381,7 +1784,7 @@ class Queue:
             return {"items": [dict(item) for item in self.items],
                     "pos": self.pos, "owner": self.owner,
                     "count": len(self.items), "version": self.version,
-                    "shuffle": self.shuffle}
+                    "mode": self.mode, "shuffle": self.mode == 4}
 
     def _normalise(self, item):
         if not isinstance(item, dict):
@@ -1412,43 +1815,105 @@ class Queue:
             clean = [item for item in clean if item]
             if not clean:
                 return 0
+            new_ids = [item["id"] for item in clean]
+            if self.mode == 4 and self.saved_order is None:
+                # Инвариант «вперемешку»: исходный порядок храним всегда,
+                # даже если список только что был пуст или восстановлен без него.
+                self.saved_order = [item["id"] for item in self.items]
+            order = list(self.saved_order) if self.saved_order else None
             if position == "next":
-                at = self.pos + 1 if self.pos >= 0 else 0
+                at = self.pos + 1 if 0 <= self.pos < len(self.items) else 0
+                current_id = (self.items[self.pos]["id"]
+                              if 0 <= self.pos < len(self.items) else None)
                 self.items[at:at] = clean
-                if not self.owner:   # «следующим» забирает ближайший переход
-                    self.owner = True
+                if order is not None:
+                    if current_id in order:
+                        at_order = order.index(current_id) + 1
+                    else:
+                        at_order = 0
+                    order[at_order:at_order] = new_ids
+                    self.saved_order = order
             else:
                 self.items.extend(clean)
+                if order is not None:
+                    order.extend(new_ids)
+                    self.saved_order = order
+            self._drop_saved_if_canonical()
             self._touch()
         return len(clean)
+
+    def _arm_pending(self, item, from_uuid, from_id):
+        now = time.time()
+        # detached_uuid не сбрасываем: удалённый трек ещё доигрывает и должен
+        # оставаться источником запоздавших сигналов до подтверждения цели.
+        self.pending = {
+            "id": item["id"],
+            "uuid": item["uuid"],
+            "until": now + self.PENDING_TIMEOUT,
+            "from": from_uuid,
+            "from_id": from_id,
+            "at": now,
+        }
+
+    def _pending_origin(self, old_item):
+        """Кто реально играет сейчас: удалённый detached или элемент курсора."""
+        if self.detached_uuid:
+            return self.detached_uuid, None
+        if old_item:
+            return old_item["uuid"], old_item["id"]
+        return None, None
 
     def play_index(self, index):
         with self.lock:
             if not (0 <= index < len(self.items)):
                 return None
+            old_pos = self.pos
+            old_item = (self.items[old_pos]
+                        if 0 <= old_pos < len(self.items) else None)
+            from_uuid, from_id = self._pending_origin(old_item)
             self.pos = index
             self.owner = True
             item = dict(self.items[index])
-            self.pending = (item["uuid"], time.time() + 8)
+            self._arm_pending(item, from_uuid, from_id)
             self._touch()
             return item
 
-    def next_item(self):
+    def _reshuffle_cycle(self, current_id):
+        """Новый круг шаффла: все треки, но не начинаем с только что игравшего."""
+        if self.saved_order is None:
+            self.saved_order = [item["id"] for item in self.items]
+        shuffled = list(self.items)
+        random.shuffle(shuffled)
+        if len(shuffled) > 1 and shuffled[0]["id"] == current_id:
+            shuffled[0], shuffled[-1] = shuffled[-1], shuffled[0]
+        self.items = shuffled
+
+    def next_item(self, auto=False):
         with self.lock:
-            if not self.owner:
+            if not self.owner or not self.items:
                 return None
-            if not self.items:
-                self.owner = False
-                self._touch()
-                return None
-            newpos = self.pos + 1 if self.pos >= 0 else 0
-            if newpos >= len(self.items):   # очередь кончилась — дальше играет R1
-                self.owner = False
-                self._touch()
-                return None
-            self.pos = newpos
+            old_pos = self.pos
+            old_item = (self.items[old_pos]
+                        if 0 <= old_pos < len(self.items) else None)
+            old_id = old_item["id"] if old_item else None
+            if old_pos < 0:
+                if self.mode != 4 and self.saved_order:
+                    self._canonicalize()
+                newpos = 0
+            elif self.mode == 3 and auto and not self.detached_uuid:
+                newpos = old_pos             # повтор текущего трека
+            else:
+                newpos = old_pos + 1
+                if newpos >= len(self.items):
+                    if self.mode == 4:
+                        self._reshuffle_cycle(old_id)
+                        newpos = 0
+                    else:
+                        newpos = self._wrap_canonical(old_id)
+            from_uuid, from_id = self._pending_origin(old_item)
             item = dict(self.items[newpos])
-            self.pending = (item["uuid"], time.time() + 8)
+            self.pos = newpos
+            self._arm_pending(item, from_uuid, from_id)
             self._touch()
             return item
 
@@ -1456,15 +1921,23 @@ class Queue:
         with self.lock:
             if not self.owner or not self.items:
                 return None
-            if self.pos == 0:              # ушли до очереди; next снова начнёт с первого
-                self.pos = -1
-                self._touch()
-                return None
-            if self.pos < 0:
-                return None
-            self.pos -= 1
-            item = dict(self.items[self.pos])
-            self.pending = (item["uuid"], time.time() + 8)
+            old_pos = self.pos
+            old_item = (self.items[old_pos]
+                        if 0 <= old_pos < len(self.items) else None)
+            old_id = old_item["id"] if old_item else None
+            if self.detached_uuid and old_pos >= 0:
+                newpos = old_pos             # шаг назад от удалённого, но играющего
+            elif old_pos <= 0:
+                if self.mode != 4 and self.saved_order:
+                    newpos = self._wrap_canonical(old_id, backwards=True)
+                else:
+                    newpos = len(self.items) - 1
+            else:
+                newpos = old_pos - 1
+            from_uuid, from_id = self._pending_origin(old_item)
+            item = dict(self.items[newpos])
+            self.pos = newpos
+            self._arm_pending(item, from_uuid, from_id)
             self._touch()
             return item
 
@@ -1477,15 +1950,32 @@ class Queue:
             for index, item in enumerate(self.items):
                 if item["id"] != item_id:
                     continue
+                removed_uuid = item["uuid"]
                 del self.items[index]
+                if self.saved_order:
+                    self.saved_order = [x for x in self.saved_order
+                                        if x != item_id]
+                if self.pending and self.pending.get("id") == item_id:
+                    self.pending = None
                 if index < self.pos:
                     self.pos -= 1
                 elif index == self.pos:
                     self.pos = index - 1   # next пойдёт на следующий за удалённым
+                    self.pending = None
+                    self.played_at = 0.0
+                    if self.items and not self.detached_uuid:
+                        # Если уже играет ранее удалённый detached-трек, он и
+                        # остаётся источником запоздавших сигналов.
+                        self.detached_uuid = removed_uuid
                 if not self.items:
                     self.pos = -1
                     self.owner = False
                     self.pending = None
+                    self.detached_uuid = None
+                    self.played_at = 0.0
+                    self.saved_order = None
+                else:
+                    self._drop_saved_if_canonical()
                 self._touch()
                 return True
             return False
@@ -1496,6 +1986,8 @@ class Queue:
         except (TypeError, ValueError):
             return False
         with self.lock:
+            if self.mode == 4:
+                return False               # порядок в шаффле не редактируем
             index = next((i for i, item in enumerate(self.items)
                           if item["id"] == item_id), None)
             if index is None or not self.items:
@@ -1506,9 +1998,29 @@ class Queue:
             current = (self.items[self.pos]["id"]
                        if 0 <= self.pos < len(self.items) else None)
             self.items.insert(to, self.items.pop(index))
+            if self.saved_order and item_id in self.saved_order:
+                # Переставляем и в исходном порядке, но не по «сырому» индексу
+                # (в списке до границы круга уже есть перемешанный префикс),
+                # а относительно видимого соседа, перед которым встал трек.
+                self.saved_order.remove(item_id)
+                at_order = None
+                # Ставим трек в исходном порядке рядом с тем же соседом,
+                # что и в видимом списке (следующим, иначе предыдущим).
+                if to + 1 < len(self.items):
+                    neighbor = self.items[to + 1]["id"]
+                    if neighbor in self.saved_order:
+                        at_order = self.saved_order.index(neighbor)
+                elif to > 0:
+                    neighbor = self.items[to - 1]["id"]
+                    if neighbor in self.saved_order:
+                        at_order = self.saved_order.index(neighbor) + 1
+                if at_order is None:
+                    at_order = max(0, min(to, len(self.saved_order)))
+                self.saved_order.insert(at_order, item_id)
             if current is not None:
                 self.pos = next(i for i, item in enumerate(self.items)
                                 if item["id"] == current)
+            self._drop_saved_if_canonical()
             self._touch()
             return True
 
@@ -1517,53 +2029,181 @@ class Queue:
             self.items = []
             self.pos = -1
             self.owner = False
+            self.mode = 1
+            self.saved_order = None
             self.pending = None
+            self.detached_uuid = None
+            self.played_at = 0.0
+            self.awaiting_confirm = False
             self._touch()
 
     def deactivate(self):
         """Пользователь запустил что-то своё — очередь больше не перехватывает."""
         with self.lock:
             if not self.owner:
+                if self.awaiting_confirm:
+                    self.awaiting_confirm = False
+                    self._touch()
                 return False
             self.owner = False
             self.pending = None
+            self.detached_uuid = None
+            self.played_at = 0.0
+            self.awaiting_confirm = False
+            self._touch()
+            return True
+
+    def lock_device(self, current_mode):
+        """Запомнить режим R1 и заблокировать его в «подряд» на время очереди."""
+        with self.lock:
+            if self.device_locked:
+                return False
+            try:
+                current_mode = int(current_mode)
+            except (TypeError, ValueError):
+                current_mode = 1
+            if current_mode not in self.MODES:
+                current_mode = 1
+            self.device_locked = True
+            self.device_mode = current_mode
+            self.dirty = True
+            return True
+
+    def restore_device_mode(self):
+        with self.lock:
+            return self.device_mode if self.device_locked else None
+
+    def clear_device_lock(self):
+        with self.lock:
+            if not self.device_locked:
+                return None
+            self.device_locked = False
+            self.dirty = True
+            return self.device_mode
+
+    def _tail_start(self):
+        return self.pos + 1 if 0 <= self.pos < len(self.items) else 0
+
+    def _drop_saved_if_canonical(self):
+        """Забыть исходный порядок, когда он уже совпадает с текущим."""
+        if (self.saved_order is not None and self.mode != 4
+                and [item["id"] for item in self.items] == self.saved_order):
+            self.saved_order = None
+
+    def _canonicalize(self):
+        """Разложить весь список в исходном порядке (начало нового круга)."""
+        if not self.saved_order:
+            return
+        rank = {item_id: i for i, item_id in enumerate(self.saved_order)}
+        self.items.sort(key=lambda item: rank.get(item["id"], len(rank)))
+        self.saved_order = None
+
+    def _wrap_canonical(self, old_id, backwards=False):
+        """Курсор на границе круга: вернуть исходный порядок списка."""
+        if self.saved_order:
+            self._canonicalize()
+            if backwards:
+                newpos = len(self.items) - 1
+                if len(self.items) > 1 and self.items[newpos]["id"] == old_id:
+                    newpos -= 1
+                return newpos
+            newpos = 0
+            if len(self.items) > 1 and self.items[newpos]["id"] == old_id:
+                newpos = 1
+            return newpos
+        return len(self.items) - 1 if backwards else 0
+
+    def _shuffle_tail(self, keep_first=False):
+        if self.saved_order is None:
+            self.saved_order = [item["id"] for item in self.items]
+        start = self._tail_start()
+        if keep_first and start < len(self.items):
+            start += 1
+        tail = self.items[start:]
+        random.shuffle(tail)
+        self.items[start:] = tail
+        self.mode = 4
+
+    def _restore_tail(self):
+        if self.saved_order:
+            rank = {item_id: i
+                    for i, item_id in enumerate(self.saved_order)}
+            start = self._tail_start()
+            tail = self.items[start:]
+            tail.sort(key=lambda item: rank.get(item["id"], len(rank)))
+            self.items[start:] = tail
+            # Если сыгранный префикс остался в порядке шаффла, исходный
+            # порядок сохраняем до границы круга — тогда новый круг снова
+            # пойдёт по порядку, а не по перемешанному списку.
+            self._drop_saved_if_canonical()
+
+    def reshuffle_pending(self):
+        """Перемешать предстоящие треки, сохранив исходный порядок для «Подряд»."""
+        with self.lock:
+            if not self.items:
+                return False
+            self._shuffle_tail()
             self._touch()
             return True
 
     def set_shuffle(self, on, keep_first=False):
-        """Перемешать предстоящие треки, не трогая текущий и уже сыгранные.
+        """Включить/выключить «вперемешку», не трогая историю и текущий трек.
 
-        Случайный порядок хранится в самой очереди: тогда следующий трек,
-        который показывает интерфейс, — это ровно тот, что включит мост.
-        keep_first оставляет ближайший трек на месте (важно для «Следующим»).
-        Выключение возвращает прежний порядок только предстоящих треков:
-        сыгранная часть и текущий остаются на месте, поэтому при
-        переключении режимов ничего не теряется и не повторяется.
+        При выключении предстоящие треки возвращаются в прежнем порядке;
+        уже сыгранные и текущий остаются на месте, поэтому при переключении
+        режимов ничего не пропадает и не повторяется.
         """
         on = bool(on)
         with self.lock:
-            if on == self.shuffle:
-                return False
-            start = self.pos + 1 if self.pos >= 0 else 0
             if on:
-                self.saved_order = [item["id"] for item in self.items[start:]]
-                if keep_first and start < len(self.items):
-                    start += 1
-                tail = self.items[start:]
-                random.shuffle(tail)
-                self.items[start:] = tail
-                self.shuffle = True
+                if self.mode == 4:
+                    return False
+                self._shuffle_tail(keep_first=keep_first)
             else:
-                if self.saved_order:
-                    rank = {item_id: i
-                            for i, item_id in enumerate(self.saved_order)}
-                    tail = self.items[start:]
-                    tail.sort(key=lambda item: rank.get(item["id"], len(rank)))
-                    self.items[start:] = tail
-                    self.saved_order = None
-                self.shuffle = False
+                if self.mode != 4:
+                    return False
+                self.mode = 1
+                self._restore_tail()
             self._touch()
             return True
+
+    def set_mode(self, value):
+        """Сменить собственный режим очереди (1..4), не отправляя его на R1."""
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return False
+        with self.lock:
+            if value not in self.MODES:
+                return False
+            if value == 4:
+                return self.set_shuffle(True)
+            if value == self.mode:
+                return False
+            if self.mode == 4:
+                self.mode = value
+                self._restore_tail()
+            else:
+                self.mode = value
+            self._touch()
+            return True
+
+    def _sync_manual_uuid_locked(self, uuid):
+        self.detached_uuid = None
+        index = next((i for i, item in enumerate(self.items)
+                      if item["uuid"] == uuid), None)
+        if index is None:
+            self.owner = False
+            self.pending = None
+            self.played_at = 0.0
+            self._touch()
+            return False
+        if index != self.pos:
+            self.pos = index
+            self.played_at = 0.0
+            self.pending = None
+            self._touch()
+        return True
 
     def note_uuid(self, uuid):
         """Плеер подтвердил трек.
@@ -1571,25 +2211,48 @@ class Queue:
         Свой переход очереди просто снимает ожидание. Если же трек сменил
         сам плеер (кнопкой), очередь подстраивает курсор, а на чужой трек
         реагирует отключением — чтобы не переигрывать уже сыгранное.
+        После загрузки подтверждаем только точный сохранённый трек: чужой
+        или другой трек на плеере не должен переставлять курсор очереди.
         """
         with self.lock:
-            if self.pending:
-                if uuid == self.pending[0]:
-                    self.pending = None
+            if not uuid:
                 return
-            if self.awaiting_confirm and uuid:
+            if self.awaiting_confirm:
                 self.awaiting_confirm = False
-            if not self.owner or not uuid:
+                expected = (self.items[self.pos]["uuid"]
+                            if 0 <= self.pos < len(self.items) else None)
+                if self.owner and expected == uuid:
+                    return
+                if self.owner:
+                    self.owner = False
+                    self.pending = None
+                    self.detached_uuid = None
+                    self.played_at = 0.0
+                    self._touch()
                 return
-            index = next((i for i, item in enumerate(self.items)
-                          if item["uuid"] == uuid), None)
-            if index is None:
-                self.owner = False
-                self._touch()
+            if self.pending:
+                if uuid == self.pending.get("uuid"):
+                    self.pending = None
+                    self.detached_uuid = None
+                    return
+                if (uuid == self.pending.get("from")
+                        or (self.detached_uuid
+                            and uuid == self.detached_uuid)):
+                    return                 # запоздавший сигнал прошлого/удалённого трека
+                self.pending = None
+                if self.owner:
+                    self._sync_manual_uuid_locked(uuid)
                 return
-            if index != self.pos:
-                self.pos = index
-                self._touch()
+            if not self.owner:
+                return
+            if self.detached_uuid and uuid == self.detached_uuid:
+                return                     # удалённый трек всё ещё играет
+            expected = (self.items[self.pos]["uuid"]
+                        if 0 <= self.pos < len(self.items) else None)
+            if uuid == expected:
+                self.detached_uuid = None  # плеер вернулся/остался на курсоре
+                return
+            self._sync_manual_uuid_locked(uuid)
 
     def play_item(self, player, item):
         body = {key: item.get(key) for key in
@@ -1600,15 +2263,38 @@ class Queue:
             log("очередь: трек не запустился:", e)
             result = None
         ok = bool(result and result.get("ok"))
-        if ok:
-            with self.lock:
+        with self.lock:
+            if ok:
                 self.played_at = time.time()
-        else:
-            with self.lock:
+            else:
                 self.owner = False
                 self.pending = None
+                self.detached_uuid = None
+                self.played_at = 0.0
                 self._touch()
         return ok
+
+    def _cancel_pending_timeout(self, pending, snap_uuid):
+        """Снять зависшее ожидание, не перескакивая чужой трек."""
+        with self.lock:
+            if self.pending is not pending:
+                return False
+            self.pending = None
+            self.detached_uuid = None
+            origin_id = pending.get("from_id")
+            if snap_uuid == (pending.get("from") or "") and origin_id is not None:
+                index = next((i for i, item in enumerate(self.items)
+                              if item["id"] == origin_id), None)
+                if index is not None:
+                    self.pos = index
+                self.owner = False
+                self.played_at = 0.0
+                self._touch()
+            else:
+                self.owner = False
+                self.played_at = 0.0
+                self._touch()
+            return True
 
     def tick(self, player):
         """Вызывается из фонового потока: пора ли включить следующий трек."""
@@ -1617,30 +2303,58 @@ class Queue:
                 return False
             pos = self.pos
             pending = self.pending
-        snap = player.snapshot()
-        if pending:
-            if snap.get("uuid") == pending[0]:
-                with self.lock:
-                    if self.pending and self.pending[0] == pending[0]:
-                        self.pending = None
-                return False
-            if time.time() < pending[1]:
-                return False
-            with self.lock:
-                if self.pending and self.pending[0] == pending[0]:
-                    self.pending = None
-        if snap.get("play_state") != 1:
-            return False
-        with self.lock:
-            if not self.owner or self.pos != pos:
-                return False
             played_at = self.played_at
             awaiting = self.awaiting_confirm
             expected = (self.items[pos]["uuid"]
                         if 0 <= pos < len(self.items) else None)
-        if awaiting and (not expected or snap.get("uuid") != expected):
-            # После рестарта очередь ещё не подтвердила свой трек: не перескакиваем,
-            # пока плеер играет что-то другое (note_uuid затем отпустит очередь).
+            detached = self.detached_uuid
+        snap = player.snapshot()
+        snap_uuid = snap.get("uuid")
+        if pending:
+            if snap_uuid == pending.get("uuid"):
+                with self.lock:
+                    if self.pending is pending:
+                        self.pending = None
+                        self.detached_uuid = None
+                return False
+            now = time.time()
+            if snap_uuid == pending.get("from"):
+                if now >= pending.get("until", 0):
+                    self._cancel_pending_timeout(pending, snap_uuid)
+                return False
+            if now < pending.get("until", 0) and snap_uuid != pending.get("uuid"):
+                # Плеер уже показывает другой трек (ручная смена): реагируем
+                # сразу, не дожидаясь таймаута.
+                if snap_uuid:
+                    self.note_uuid(snap_uuid)
+                return False
+            self._cancel_pending_timeout(pending, snap_uuid)
+            return False
+        if awaiting and (not expected or snap_uuid != expected):
+            # После рестарта очередь ещё не подтвердила свой трек: не
+            # перескакиваем, пока плеер играет что-то другое.
+            return False
+        if awaiting and expected and snap_uuid == expected:
+            with self.lock:
+                self.awaiting_confirm = False
+        if detached and snap_uuid == expected:
+            # Плеер всё-таки на прежнем треке (удалённый ещё не заиграл).
+            with self.lock:
+                if self.detached_uuid == detached:
+                    self.detached_uuid = None
+            detached = None
+        with self.lock:
+            if not self.owner or self.pos != pos:
+                return False
+            played_at = self.played_at
+            expected = (self.items[pos]["uuid"]
+                        if 0 <= pos < len(self.items) else None)
+            detached = self.detached_uuid
+        if not expected or (snap_uuid != expected and snap_uuid != detached):
+            if snap_uuid:
+                self.note_uuid(snap_uuid)
+            return False
+        if snap.get("play_state") != 1:
             return False
         progress_at = snap.get("progress_at")
         if played_at and (not progress_at or progress_at <= played_at):
@@ -1657,7 +2371,7 @@ class Queue:
         with self.lock:                # состояние могло измениться, пока считали
             if not self.owner or self.pos != pos:
                 return False
-        item = self.next_item()
+        item = self.next_item(auto=True)
         if item:
             self.play_item(player, item)
         return True
@@ -1675,11 +2389,39 @@ class Player:
         self.want_connected = bool(default_host)
         self.cover = None
         self.cover_uuid = None       # какому треку принадлежит self.cover
+        self.meta_uuid = None        # какому uuid принадлежат state["meta"]
+        self._uuid_epoch = 0         # меняется при смене uuid (для гонок GET/сигналов)
+        self._meta_epoch = 0         # меняется при смене meta
+        self._cover_epoch = 0        # меняется при получении новой обложки
+        self._cover_req_at = 0.0     # троттлинг повторных запросов обложки
+        self._cover_req_pending = False
+        self._cover_req_gen = 0
+        self.cover_save_lock = threading.Lock()   # порядок записи обложек в кеш
         self.fav_cache = None        # {"uuids": [...], "at": time}
         self.state = blank_state()
         self.auto_reconnect = auto_reconnect
         self.verbose = verbose
+        self._queue_sync_at = 0.0
         threading.Thread(target=self._worker, daemon=True).start()
+
+    def _save_current_cover(self):
+        """Сохранить в кеш только актуальную подтверждённую обложку.
+
+        cover_save_lock задаёт порядок записей: медленная запись старой
+        обложки не завершится после записи новой (обложка альбома — от
+        последней полученной)."""
+        with self.cover_save_lock:
+            with self.lock:
+                uuid = self.state.get("uuid")
+                data = self.cover
+                if not (uuid and data and self.cover_uuid == uuid
+                        and self.meta_uuid == uuid
+                        and not is_blank_cover(data)):
+                    return
+                meta = dict(self.state.get("meta") or {})
+                if not meta:
+                    return
+            COVERSTORE.save_player_cover(data, meta, uuid=uuid)
 
     def snapshot(self):
         with self.lock:
@@ -1701,13 +2443,17 @@ class Player:
         with self.lock:
             if not self.cover or is_blank_cover(self.cover):
                 return None
-            if (self.cover_uuid is not None
-                    and self.cover_uuid != self.state.get("uuid")):
+            uuid = self.state.get("uuid")
+            if not uuid or self.cover_uuid != uuid:
                 return None
             return self.cover
 
     def _update(self, **kw):
         with self.lock:
+            if "uuid" in kw and kw["uuid"] != self.state.get("uuid"):
+                self._uuid_epoch += 1
+            if "meta" in kw and kw["meta"] != self.state.get("meta"):
+                self._meta_epoch += 1
             self.state.update(kw)
         self.hub.publish(self.snapshot())
 
@@ -1788,6 +2534,12 @@ class Player:
             self.link = link
             self.cover = None
             self.cover_uuid = None
+            self.meta_uuid = None
+            self._uuid_epoch += 1
+            self._meta_epoch += 1
+            self._cover_epoch += 1
+            self._cover_req_pending = False
+            self._cover_req_gen += 1
             self.fav_cache = None
             self.state = blank_state()
             self.state["host"] = host
@@ -1812,6 +2564,28 @@ class Player:
         except Exception as e:
             log("размер обложки не задан:", e)
         self.request_status(link, cover=True)
+        try:
+            if QUEUE.needs_order_repair():
+                library = queue_items_from_uri(URI_ALL_SONGS)
+                if QUEUE.repair_order_from_library(library):
+                    self.publish()
+        except Exception as e:
+            log("порядок очереди не восстановлен:", e)
+
+    def _read_uuid_meta(self, link):
+        """Перечитать uuid и теги — для проверки, что обложка от того же трека."""
+        try:
+            vals, _ = link.call(A_PLAY_UUID, wait=2.0, with_sig=True)
+        except TimeoutError:
+            return _MISSING, _MISSING
+        uuid = _last_text(vals)
+        if uuid is _MISSING:
+            return _MISSING, _MISSING
+        try:
+            mvals, _ = link.call(A_META_INFO, wait=2.0, with_sig=True)
+        except TimeoutError:
+            return uuid, _MISSING
+        return uuid, _pick_meta(mvals)
 
     def _read_status(self, link, cover=False):
         """Собрать состояние из ответов на GET-запросы.
@@ -1854,17 +2628,38 @@ class Player:
                 if meta is not _MISSING:
                     changes[key] = meta
         if cover:
-            try:
-                vals, _sig = link.call(A_COVER, wait=4.0, with_sig=True)
-            except TimeoutError as e:
-                log("обложка не получена:", e)
-            except (ConnectionError, OSError):
-                pass
-            else:
+            for _attempt in range(2):
+                try:
+                    vals, _sig = link.call(A_COVER, wait=4.0, with_sig=True)
+                except TimeoutError as e:
+                    log("обложка не получена:", e)
+                    break
+                except (ConnectionError, OSError):
+                    break
                 data = next((v for v in reversed(vals)
                              if isinstance(v, (bytes, bytearray)) and v), None)
-                if data:
+                if not data:
+                    break
+                # Читаем uuid/теги ещё раз после обложки: если трек сменился
+                # между GET-запросами, картинка уже чужая.
+                try:
+                    post_uuid, post_meta = self._read_uuid_meta(link)
+                except (ConnectionError, OSError):
+                    break
+                base_uuid = changes.get("uuid", self.state.get("uuid"))
+                base_meta = changes.get("meta", self.state.get("meta"))
+                if (post_uuid is not _MISSING and post_meta is not _MISSING
+                        and post_uuid == base_uuid
+                        and meta_identity(post_meta) == meta_identity(base_meta)):
                     changes["_cover"] = bytes(data)
+                    break
+                # трек/теги сменились — обновляем их и пробуем ещё раз
+                if post_uuid is not _MISSING:
+                    changes["uuid"] = post_uuid
+                if post_meta is not _MISSING:
+                    changes["meta"] = post_meta
+                if post_uuid is _MISSING or post_meta is _MISSING:
+                    break
         return changes
 
     def request_status(self, link=None, cover=False):
@@ -1872,6 +2667,10 @@ class Player:
         if not link:
             return
         with self.status_lock:
+            with self.lock:
+                uuid_epoch = self._uuid_epoch
+                meta_epoch = self._meta_epoch
+                cover_epoch = self._cover_epoch
             changes = self._read_status(link, cover)
             if not changes:
                 return
@@ -1880,23 +2679,59 @@ class Player:
             art = changes.pop("_cover", None)
             if is_blank_cover(art):      # заглушка вместо обложки
                 art = None
+            applied_meta = None
+            need_save = False
             with self.lock:
                 if self.link is not link:   # за время запроса переподключились
                     return
+                old_uuid = self.state.get("uuid")
+                # Сигнал, пришедший во время GET, свежее ответа: не откатываем
+                # трек/теги и не привязываем обложку к разъехавшимся данным.
+                if (self._uuid_epoch != uuid_epoch
+                        and changes.get("uuid") != self.state.get("uuid")):
+                    changes.pop("uuid", None)
+                    changes.pop("meta", None)
+                    art = None
+                elif (self._meta_epoch != meta_epoch
+                      and meta_identity(changes.get("meta"))
+                      != meta_identity(self.state.get("meta"))):
+                    changes.pop("meta", None)
+                    art = None
+                if art and self._cover_epoch != cover_epoch:
+                    art = None           # сигнал с более свежей обложкой уже пришёл
+                uuid_in = changes.get("uuid")
+                if "uuid" in changes and changes["uuid"] != old_uuid:
+                    self._uuid_epoch += 1
+                if ("meta" in changes
+                        and changes["meta"] != self.state.get("meta")):
+                    self._meta_epoch += 1
                 self.state.update(changes)
+                if "meta" in changes:
+                    self.meta_uuid = self.state.get("uuid")
+                    if isinstance(changes["meta"], dict):
+                        applied_meta = dict(changes["meta"])
+                    need_save = True
+                elif "uuid" in changes and changes["uuid"] != old_uuid:
+                    self.meta_uuid = None
                 if art:
                     self.cover = art
                     self.cover_uuid = self.state.get("uuid")
+                    self._cover_epoch += 1
                     self.state["cover_version"] += 1
-            meta = changes.get("meta")
-            if isinstance(meta, dict):
-                COVERSTORE.learn(meta.get("album"), meta.get("artist"))
-            if art:
-                with self.lock:
-                    state_meta = dict(self.state.get("meta") or {})
-                COVERSTORE.save_player_cover(art, state_meta)
-            if "uuid" in changes:
-                QUEUE.note_uuid(changes["uuid"])
+                    need_save = True
+            if applied_meta:
+                COVERSTORE.learn(applied_meta.get("album"),
+                                 applied_meta.get("artist"))
+                COVERSTORE.learn_song(applied_meta.get("title"),
+                                      applied_meta.get("artist"))
+            if need_save:
+                # Пришла обложка или обновились теги — сохраняем последнюю
+                # обложку под подтверждёнными тегами этого трека. Порядок
+                # записей гарантирует _save_current_cover.
+                self._save_current_cover()
+            if uuid_in is not None and (uuid_in != old_uuid
+                                        or QUEUE.awaiting_confirm):
+                QUEUE.note_uuid(uuid_in)
         self.hub.publish(self.snapshot())
 
     def _on_close(self, link):
@@ -1928,43 +2763,108 @@ class Player:
         elif action == A_PLAY_UUID:
             if not isinstance(v, str):
                 return
-            QUEUE.note_uuid(v)
             with self.lock:
                 changed = v != self.state.get("uuid")
+            if changed or QUEUE.awaiting_confirm:
+                QUEUE.note_uuid(v)
             if changed:
-                # Обложка прошлого трека остаётся в памяти до прихода новой.
-                # Меняем версию сразу: /api/cover перестанет её отдавать
-                # (cover_uuid уже не совпадает), а клиент перезапросит картинку.
+                # Обложка и теги прошлого трека не должны привязаться к новому:
+                # старая картинка остаётся в памяти, но current_cover её уже не
+                # отдаёт (cover_uuid ≠ uuid), а новая обложка ждёт свои теги.
                 with self.lock:
-                    ver = self.state["cover_version"] + 1
-                self._update(uuid=v, cover_version=ver)
-                self._request_async(cover=True)   # не блокируем поток приёма
+                    if self.state.get("uuid") != v:
+                        self.state["uuid"] = v
+                        self._uuid_epoch += 1
+                        self._cover_epoch += 1
+                        self.meta_uuid = None
+                        self.state["cover_version"] += 1
+                self.hub.publish(self.snapshot())
+                self._request_cover_async()   # не блокируем поток приёма
         elif action == A_META_INFO:
             meta = _pick_meta(vals)
             if meta is _MISSING:
                 return
-            self._update(meta=meta)
+            with self.lock:
+                uuid = self.state.get("uuid")
+                if meta != self.state.get("meta"):
+                    self._meta_epoch += 1
+                self.state["meta"] = meta
+                self.meta_uuid = uuid
+                has_cover = bool(uuid and self.cover
+                                 and self.cover_uuid == uuid
+                                 and not is_blank_cover(self.cover))
+                need_cover = bool(uuid and not has_cover)
             COVERSTORE.learn(meta.get("album"), meta.get("artist"))
+            COVERSTORE.learn_song(meta.get("title"), meta.get("artist"))
+            if has_cover:
+                # Обложка могла прийти раньше тегов — сохраняем её под ними.
+                self._save_current_cover()
+            if need_cover:
+                self._request_cover_async()
+            self.hub.publish(self.snapshot())
         elif action == A_COVER:
             data = next((x for x in reversed(vals)
                          if isinstance(x, (bytes, bytearray)) and x), None)
             if data and not is_blank_cover(data):
+                data = bytes(data)
                 with self.lock:
-                    self.cover = bytes(data)
-                    self.cover_uuid = self.state.get("uuid")
-                    ver = self.state["cover_version"] + 1
-                    meta = dict(self.state.get("meta") or {})
-                self._update(cover_version=ver)
-                # Прошивка присылает обложку сигналом, а не в RETURN: к этому
-                # моменту метаданные уже текущего трека, так что кладём её в
-                # кеш сразу — иначе честная обложка с плеера не сохранится.
-                COVERSTORE.save_player_cover(self.cover, meta)
+                    uuid = self.state.get("uuid")
+                    ok = bool(uuid and self.meta_uuid == uuid)
+                    if ok:
+                        self.cover = data
+                        self.cover_uuid = uuid
+                        self._cover_epoch += 1
+                        self.state["cover_version"] += 1
+                if ok:
+                    # Сначала кеш (и обложка альбома), потом версия для клиента:
+                    # иначе UI перезапросит старую картинку раньше записи.
+                    self._save_current_cover()
+                    self.hub.publish(self.snapshot())
+                else:
+                    # Обложка пришла раньше тегов/сменился трек — не привязываем
+                    # её к неподтверждённым метаданным, а перечитываем статус.
+                    self._request_cover_async()
         elif action == A_PLAY_ERROR:
             self._update(play_error=v)
         elif action == A_RESET_DATA:
             self._request_async(cover=True)
         elif self.verbose:
             log("сигнал", hex(action), vals)
+
+    def _request_cover_async(self):
+        """Запросить обложку с плеера, не чаще раза в ~0.7 с.
+
+        Если запрос пришёл раньше срока, ставим отложенный хвостовой запрос:
+        событие (например, приход тегов после обложки) не должно теряться."""
+        with self.lock:
+            now = time.time()
+            wait = 0.7 - (now - self._cover_req_at)
+            if wait <= 0:
+                self._cover_req_at = now
+                self._cover_req_pending = False
+                self._cover_req_gen += 1
+                delay = 0.0
+            elif self._cover_req_pending:
+                return
+            else:
+                self._cover_req_pending = True
+                self._cover_req_gen += 1
+                gen = self._cover_req_gen
+                delay = wait
+        if delay <= 0:
+            self._request_async(cover=True)
+            return
+        timer = threading.Timer(delay, self._delayed_cover_request, args=(gen,))
+        timer.daemon = True
+        timer.start()
+
+    def _delayed_cover_request(self, gen):
+        with self.lock:
+            if gen != self._cover_req_gen:
+                return
+            self._cover_req_pending = False
+            self._cover_req_at = time.time()
+        self._request_async(cover=True)
 
     def _request_async(self, cover=False):
         link = self.link
@@ -2022,17 +2922,39 @@ class Player:
             return True
         return False
 
-    def release_queue_shuffle(self):
-        """Очередь отпустила переходы — вернуть плееру «вперемешку».
+    def sync_queue_device(self):
+        """Держать R1 в «подряд», пока очередь активна; вернуть прежний режим.
 
-        Пока очередь играет вперемешку, R1 держится в режиме «подряд»:
-        иначе он сам выбирает следующий трек и следующий в интерфейсе
-        не совпадает с тем, что реально заиграет.
+        Режим плеера меняется только здесь и при явном выходе из очереди.
+        Если R1 недоступен, попытка повторится позже (не чаще раза в 2 с).
         """
-        if QUEUE.owner or not QUEUE.shuffle:
+        if not self.link:
             return
-        QUEUE.set_shuffle(False)
-        self.set_device_mode(4)
+        with self.lock:
+            device_mode = self.state.get("play_mode")
+        if device_mode not in Queue.MODES:
+            return                     # режим R1 ещё не прочитан
+        if QUEUE.owner:
+            if not QUEUE.device_locked:
+                QUEUE.lock_device(device_mode)
+            if device_mode != 1:
+                now = time.time()
+                if now - self._queue_sync_at >= 2:
+                    if not self.set_device_mode(1):
+                        self._queue_sync_at = now
+            return
+        restore = QUEUE.restore_device_mode()
+        if restore is None:
+            return
+        if device_mode == restore:
+            QUEUE.clear_device_lock()
+            return
+        now = time.time()
+        if now - self._queue_sync_at >= 2:
+            if self.set_device_mode(restore):
+                QUEUE.clear_device_lock()
+            else:
+                self._queue_sync_at = now
 
     def control(self, cmd, value=None):
         link = self.require()
@@ -2050,8 +2972,7 @@ class Player:
                 if self.play_item(item):
                     return {"ok": True, "code": 0, "queue": True}
                 return {"ok": False, "code": -1, "queue": True}
-            self.publish()             # очередь могла только что закончиться
-            self.release_queue_shuffle()
+            self.publish()
             r = link.call(A_NEXT)
         elif cmd == "prev":
             item = QUEUE.prev_item()
@@ -2060,7 +2981,6 @@ class Player:
                     return {"ok": True, "code": 0, "queue": True}
                 return {"ok": False, "code": -1, "queue": True}
             self.publish()
-            self.release_queue_shuffle()
             r = link.call(A_PREV)
         elif cmd == "volume":
             r = link.call(A_SET_VOLUME, [("y", int(value))])
@@ -2069,21 +2989,29 @@ class Player:
             r = link.call(A_SET_PROGRESS, [("u", int(value))])
             self._update(progress=int(value), progress_at=time.time())
         elif cmd == "mode":
-            value = int(value)
-            if value == 4 and QUEUE.owner:
-                # «Вперемешку» делает сама очередь: она уже перемешала список,
-                # а R1 в режиме «подряд» играет ровно показанный трек.
-                QUEUE.set_shuffle(True)
-                self.set_device_mode(1)
-                return {"ok": True, "code": 0, "queue": True}
-            if value != 4:
-                QUEUE.set_shuffle(False)
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                raise ValueError("неверный режим %r" % (value,))
+            if value not in Queue.MODES:
+                raise ValueError("неизвестный режим %r" % value)
+            if QUEUE.owner:
+                # Пока очередь активна, кнопка режима управляет очередью.
+                # R1 остаётся в «подряд», иначе его автопереходы конфликтуют
+                # с PlayUuid и путают сыгранные/несыгранные треки.
+                changed = QUEUE.set_mode(value)
+                self.sync_queue_device()
+                self.publish()
+                return {"ok": True, "code": 0, "queue": True, "changed": changed}
             r = link.call(A_SET_PLAY_MODE, [("y", value)])
             if r[0] >= 0:
                 self._update(play_mode=value)
         elif cmd == "refresh":
+            before = self.state.get("cover_version")
             self.request_status(link, cover=True)
-            return {"ok": True}
+            after = self.state.get("cover_version")
+            return {"ok": True, "updated": after != before,
+                    "cover_version": after}
         else:
             raise ValueError("неизвестная команда %r" % cmd)
         if cmd in ("play", "pause", "stop") and r[0] >= 0:
@@ -2096,18 +3024,30 @@ class Player:
     def play_item(self, item):
         """Включить конкретный трек очереди и разослать состояние."""
         ok = QUEUE.play_item(self, item)
+        self.sync_queue_device()
         self.publish()
         return ok
 
     def play(self, body, from_queue=False):
-        if not from_queue and QUEUE.deactivate():
-            self.publish()
-            self.release_queue_shuffle()
         link = self.require()
+        if from_queue:
+            self.sync_queue_device()
+        else:
+            if QUEUE.deactivate():
+                self.publish()
+            self.sync_queue_device()      # вернуть R1 его прежний режим
+            if body.get("mode") is not None:
+                try:
+                    mode = int(body["mode"])
+                except (TypeError, ValueError):
+                    mode = None
+                if mode in Queue.MODES and self.state.get("play_mode") != mode:
+                    if self.set_device_mode(mode):
+                        QUEUE.clear_device_lock()
         if body.get("track"):
             r = link.play_track_uuid(uri_folder(body["dir"]), body["file"], body["track"])
         elif body.get("uuid"):
-            r = link.play_uuid(body["uri"], body["uuid"])
+            r = link.play_uuid(body.get("uri") or URI_ALL_SONGS, body["uuid"])
         else:
             index = int(body.get("index") or 0)
             items = link.list_page(body["uri"], index, index)
@@ -2231,16 +3171,10 @@ def _queue_worker():
         time.sleep(0.15)
         try:
             QUEUE.flush()                 # очередь должна пережить закрытие окна
+            PLAYER.sync_queue_device()    # режим R1: подряд в очереди, прежний вне неё
             if QUEUE.owner and PLAYER.link:
-                if (PLAYER.state.get("play_mode") == 4
-                        and not QUEUE.shuffle):
-                    # очередь включилась при активном «вперемешку»: первый
-                    # трек оставляем как есть, остальные перемешиваем сами
-                    QUEUE.set_shuffle(True, keep_first=True)
-                    PLAYER.set_device_mode(1)
                 if QUEUE.tick(PLAYER):
                     PLAYER.publish()
-                PLAYER.release_queue_shuffle()   # очередь могла только что кончиться
         except Exception as e:
             log("очередь:", e)
 
@@ -2320,7 +3254,7 @@ class Handler(BaseHTTPRequestHandler):
         if not img:
             return self._send(404, {"error": "no cover"})
         ctype = "image/png" if img[:4] == b"\x89PNG" else "image/jpeg"
-        self._send(200, bytes(img), ctype)
+        self._send(200, bytes(img), ctype, {"Cache-Control": "no-store"})
 
     def _album_cover(self, q):
         if not COVERS_ON:
@@ -2444,26 +3378,37 @@ class Handler(BaseHTTPRequestHandler):
             added = QUEUE.add(queue_items_from_uri(b.get("uri")),
                               str(b.get("position") or "end"))
         elif action == "add_random":
-            added = QUEUE.add(random_queue_items(b.get("uri")),
+            # Сначала кладём медиатеку в исходном порядке, а «вперемешку»
+            # включаем как режим очереди: тогда «Подряд» вернёт обычный
+            # порядок медиатеки, а не останется навсегда перемешанным.
+            added = QUEUE.add(queue_items_from_uri(b.get("uri")),
                               str(b.get("position") or "end"))
+            if added:
+                if QUEUE.mode == 4:
+                    # Уже «вперемешку»: перемешиваем и добавленный хвост,
+                    # не теряя исходный порядок для «Подряд».
+                    QUEUE.reshuffle_pending()
+                else:
+                    QUEUE.set_shuffle(True)
         elif action == "play":
             item = QUEUE.play_index(int(b.get("index") or 0))
-            if PLAYER.snapshot().get("play_mode") == 4:
-                QUEUE.set_shuffle(True)   # текущий уже выбран, дальше — вперемешку
-                PLAYER.set_device_mode(1)
             if item:
                 added = 1 if PLAYER.play_item(item) else 0
         elif action == "remove":
             QUEUE.remove(b.get("id"))
         elif action == "move":
-            QUEUE.move(b.get("id"), b.get("to"))
+            if not QUEUE.move(b.get("id"), b.get("to")) and QUEUE.shuffle:
+                self._send(200, {"ok": False,
+                                 "error": "Выключите «Вперемешку», чтобы менять порядок",
+                                 "added": 0, "queue": QUEUE.full()})
+                return
         elif action == "clear":
             QUEUE.clear()
         elif action == "deactivate":
             QUEUE.deactivate()
         else:
             raise ValueError("неизвестное действие очереди %r" % action)
-        PLAYER.release_queue_shuffle()
+        PLAYER.sync_queue_device()
         PLAYER.publish()
         self._send(200, {"ok": True, "added": added, "queue": QUEUE.full()})
 

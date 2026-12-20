@@ -453,12 +453,24 @@ input[type="range"]::-moz-range-thumb {
                max(140px, calc(100vh - var(--chrome) - 330px)));
 }
 .ov-cover {
+  position: relative;
   width: var(--cover); height: var(--cover); margin: 0 auto; border-radius: 18px;
   display: grid; place-items: center; overflow: hidden;
   background-size: cover; background-position: center;
   color: rgba(255,255,255,.9); font-size: 56px; font-weight: 700;
   box-shadow: 0 18px 60px rgba(0,0,0,.35);
 }
+.ov-cover[data-clickable="true"] { cursor: pointer; }
+.ov-cover[data-clickable="true"]:hover { filter: brightness(1.04); }
+.ov-cover[data-clickable="true"]:active { transform: scale(.992); }
+.ov-cover.busy { cursor: progress; }
+.ov-cover.busy::after {
+  content: ""; position: absolute; width: 42px; height: 42px; border-radius: 50%;
+  border: 3px solid rgba(255,255,255,.35); border-top-color: #fff;
+  box-shadow: 0 2px 12px rgba(0,0,0,.35);
+  animation: cover-spin .8s linear infinite;
+}
+@keyframes cover-spin { to { transform: rotate(360deg); } }
 .ov-titles { margin: 18px 0 0; }
 .ov-title {
   display: block; width: 100%; max-width: 100%; margin: 0; padding: 2px 8px;
@@ -572,7 +584,7 @@ input[type="range"]::-moz-range-thumb {
   <symbol id="i-pause" viewBox="0 0 24 24"><path d="M6.5 4h3.6c.5 0 .9.4.9.9v14.2c0 .5-.4.9-.9.9H6.5a.9.9 0 0 1-.9-.9V4.9c0-.5.4-.9.9-.9zm7.4 0h3.6c.5 0 .9.4.9.9v14.2c0 .5-.4.9-.9.9h-3.6a.9.9 0 0 1-.9-.9V4.9c0-.5.4-.9.9-.9z"/></symbol>
   <symbol id="i-prev" viewBox="0 0 24 24"><path d="M6 5a1 1 0 0 1 2 0v14a1 1 0 0 1-2 0V5zm13.3.3c.9-.6 1.7-.1 1.7.9v12.5c0 1-.9 1.5-1.7.9L10.6 13a1.1 1.1 0 0 1 0-1.9l8.7-5.8z"/></symbol>
   <symbol id="i-next" viewBox="0 0 24 24"><path d="M16 5a1 1 0 0 1 2 0v14a1 1 0 0 1-2 0V5zM4.7 5.3c-.9-.6-1.7-.1-1.7.9v12.5c0 1 .9 1.5 1.7.9l8.7-6.5a1.1 1.1 0 0 0 0-1.9L4.7 5.3z"/></symbol>
-  <symbol id="i-order" viewBox="0 0 24 24"><path d="M4 6h11a1 1 0 1 1 0 2H4a1 1 0 1 1 0-2zm0 5h11a1 1 0 1 1 0 2H4a1 1 0 1 1 0-2zm0 5h7a1 1 0 1 1 0 2H4a1 1 0 1 1 0-2zm14.5-4.5V9h2v2.5H19V14h-2v-2.5h1.5zm0 0H17V4h-2v4h-1.5l2.75 3L19 8h-2.5V6.5h.5v0z" opacity="0"/><path d="M4 6h10a1 1 0 0 1 0 2H4a1 1 0 1 1 0-2zm0 5h10a1 1 0 0 1 0 2H4a1 1 0 1 1 0-2zm0 5h6a1 1 0 0 1 0 2H4a1 1 0 1 1 0-2zm14-5h-3v5.1a3.4 3.4 0 0 0-1-.1h-1V9a1 1 0 0 1 1-1h1V6h-2V4h2a2 2 0 0 1 2 2v2h1a1 1 0 0 1 0 2h-1zm-4 7a2 2 0 0 1-2-2H4v-2h6a4 4 0 0 0 4 4z"/></symbol>
+  <symbol id="i-order" viewBox="0 0 24 24"><path d="M4 6h10a1 1 0 0 1 0 2H4a1 1 0 1 1 0-2zm0 5h10a1 1 0 0 1 0 2H4a1 1 0 1 1 0-2zm0 5h7a1 1 0 0 1 0 2H4a1 1 0 1 1 0-2zM20 5v11.2l.9-.9a1 1 0 0 1 1.4 1.4l-2.6 2.6a1 1 0 0 1-1.4 0l-2.6-2.6a1 1 0 0 1 1.4-1.4l.9.9V5a1 1 0 0 1 2 0z"/></symbol>
   <symbol id="i-repeat" viewBox="0 0 24 24"><path d="M7 7h10v2.4a.6.6 0 0 0 1 .4l3.2-3a.6.6 0 0 0 0-.9L18 3a.6.6 0 0 0-1 .4V5H7a4 4 0 0 0-4 4v1h2V9a2 2 0 0 1 2-2zm10 10H7v-2.4a.6.6 0 0 0-1-.4l-3.2 3a.6.6 0 0 0 0 .9L6 21a.6.6 0 0 0 1-.4V19h10a4 4 0 0 0 4-4v-1h-2v1a2 2 0 0 1-2 2z"/></symbol>
   <symbol id="i-repeat1" viewBox="0 0 24 24"><path d="M7 7h10v2.4a.6.6 0 0 0 1 .4l3.2-3a.6.6 0 0 0 0-.9L18 3a.6.6 0 0 0-1 .4V5H7a4 4 0 0 0-4 4v1h2V9a2 2 0 0 1 2-2zm10 10H7v-2.4a.6.6 0 0 0-1-.4l-3.2 3a.6.6 0 0 0 0 .9L6 21a.6.6 0 0 0 1-.4V19h10a4 4 0 0 0 4-4v-1h-2v1a2 2 0 0 1-2 2zm-4-9.5h-2L9 9v1.5h2V15h2V7.5z"/></symbol>
   <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M16.9 4.1a.6.6 0 0 1 1-.4l3.1 3a.6.6 0 0 1 0 .9l-3.1 3a.6.6 0 0 1-1-.4V8.9h-2.3c-1.2 0-2.3.5-3 1.5L8 15.2a5.4 5.4 0 0 1-4.4 2.3H2v-2h1.6c1.2 0 2.3-.5 3-1.5l3.6-4.9a5.4 5.4 0 0 1 4.4-2.2h2.3V4.1zM2 6.5h1.6c1.2 0 2.3.5 3 1.5l1 1.3-1.3 1.7-1.2-1.6a2.4 2.4 0 0 0-1.5-.9H2v-2zm12.6 8.6h2.3v2.2a.6.6 0 0 0 1 .4l3.1-3a.6.6 0 0 0 0-.9l-3.1-3a.6.6 0 0 0-1 .4v1.9h-2.3c-.5 0-1 .1-1.4.3l-1.4 1.9c.4-.2.8-.2 1.4-.2l1.4-.4z"/></symbol>
@@ -724,7 +736,7 @@ input[type="range"]::-moz-range-thumb {
   <div class="ov-bg" id="ov-bg"></div>
   <button class="iconbtn ov-close" id="btn-close" aria-label="Закрыть"><svg><use href="#i-chevron"/></svg></button>
   <div class="ov-body">
-    <button class="ov-cover" id="ov-cover" aria-label="Обложка">♪</button>
+    <button type="button" class="ov-cover" id="ov-cover" aria-label="Обложка">♪</button>
     <div class="ov-titles">
       <button type="button" class="ov-title" id="ov-title">Ничего не играет</button>
       <button type="button" class="ov-artist" id="ov-artist" hidden></button>
@@ -864,7 +876,8 @@ function artistFromUri(uri) {
   const m = /@\[03\]([^@\[\]]*)@/.exec(uri);
   return m ? m[1] : "";
 }
-let coverObserver = null, coverQueue = [], coverActive = 0;
+let coverObserver = null, coverQueue = [], coverActive = 0, coverRev = 0;
+const coverImgs = new Set();
 function initCoverObserver() {
   if (coverObserver || typeof IntersectionObserver !== "function") return;
   coverObserver = new IntersectionObserver((entries) => {
@@ -874,35 +887,95 @@ function initCoverObserver() {
     }
   }, { rootMargin: "320px" });
 }
+function coverUrl(url) {
+  if (!url) return url;
+  return url + (url.includes("?") ? "&" : "?") + "cv=" + coverRev;
+}
+function pruneCoverImgs() {
+  for (const img of coverImgs) {
+    if (!img.isConnected) {
+      if (coverObserver) coverObserver.unobserve(img);
+      coverImgs.delete(img);
+    }
+  }
+}
 function applyCover(img) {
+  /* img.dataset.src / fallback уже заданы; храним базовые URL без версии,
+     версию добавляем при загрузке, чтобы обновлять картинки без пересборки. */
+  const sources = [];
+  if (img.dataset.src) sources.push(img.dataset.src);
+  if (img.dataset.fallback) sources.push(img.dataset.fallback);
+  if (!sources.length) return;
+  img._coverSources = sources;
+  img._coverToken = (img._coverToken || 0) + 1;
+  if (coverImgs.size > 400) pruneCoverImgs();
+  coverImgs.add(img);
   initCoverObserver();
   if (coverObserver) coverObserver.observe(img);
   else queueCover(img);
 }
 function queueCover(img) {
-  if (img.dataset.queued) return;
-  img.dataset.queued = "1";
-  coverQueue.push(img);
+  if (!img._coverSources || !img._coverSources.length) return;
+  img._coverToken = (img._coverToken || 0) + 1;
+  coverQueue.push({ img, token: img._coverToken });
   pumpCovers();
 }
 function pumpCovers() {
-  function done() { coverActive--; pumpCovers(); }
+  const done = () => { coverActive--; pumpCovers(); };
   while (coverActive < 3 && coverQueue.length) {
-    const img = coverQueue.shift();
+    const job = coverQueue.shift();
+    const img = job.img;
+    if (!img.isConnected) { coverImgs.delete(img); continue; }
+    if (job.token !== img._coverToken) continue;   // задание устарело
     coverActive++;
-    img.onload = () => { img.classList.add("loaded"); done(); };
-    img.onerror = () => {
-      const fallback = img.dataset.fallback;   // например, обложка альбома → трека
-      if (fallback) {
-        delete img.dataset.fallback;
-        img.src = fallback;
+    const sources = img._coverSources || [];
+    let idx = 0;
+    const next = () => {
+      if (job.token !== img._coverToken) { done(); return; }
+      if (idx >= sources.length) {
+        // обложки нет: не оставляем старую (чужую/устаревшую) картинку
+        img.classList.remove("loaded");
+        img.removeAttribute("src");
+        done();
         return;
       }
-      img.remove();
-      done();
+      const url = coverUrl(sources[idx++]);
+      const probe = new Image();
+      probe.onload = () => {
+        if (job.token !== img._coverToken) { done(); return; }
+        img.src = url;
+        img.classList.add("loaded");
+        done();
+      };
+      probe.onerror = next;                      // например, альбом → трек
+      probe.src = url;
     };
-    img.src = img.dataset.src;
+    next();
   }
+}
+function refreshCovers() {
+  /* Пришла новая обложка с плеера (или сменился трек): она могла обновить
+     и обложку трека, и обложку альбома — перезапрашиваем все картинки с
+     новой версией URL. */
+  coverRev++;
+  const vh = innerHeight, vw = innerWidth;
+  for (const img of Array.from(coverImgs)) {
+    if (!img.isConnected) {
+      if (coverObserver) coverObserver.unobserve(img);
+      coverImgs.delete(img);
+      continue;
+    }
+    img._coverToken = (img._coverToken || 0) + 1;   // отменяем старую загрузку
+    const r = img.getBoundingClientRect();
+    const near = r.width > 0 && r.bottom >= -320 && r.top <= vh + 320 &&
+                 r.right >= 0 && r.left <= vw;
+    if (!coverObserver || near) queueCover(img);
+    else {
+      coverObserver.unobserve(img);
+      coverObserver.observe(img);
+    }
+  }
+  coverQueue = coverQueue.filter((job) => job.token === job.img._coverToken);
 }
 
 /* ======================================================= состояние */
@@ -951,13 +1024,24 @@ function render(s) {
     $(id).querySelector("use").setAttribute("href", playing ? "#i-pause" : "#i-play");
     $(id).setAttribute("aria-label", playing ? "Пауза" : "Играть");
   }
-  // «Вперемешку» при активной очереди делает мост: R1 при этом в «подряд»,
-  // но пользователю показываем shuffle — список очереди уже перемешан.
-  const modeId = (s.queue && s.queue.shuffle) ? 4 : (s.play_mode || 1);
+  /* Клик по обложке в развёрнутом плеере перезапрашивает её с плеера —
+     только пока играет трек. В покое кнопка остаётся просто обложкой. */
+  const ovCover = $("ov-cover");
+  const canRefreshCover = linked && !!s.uuid && playing;
+  ovCover.dataset.clickable = canRefreshCover ? "true" : "false";
+  ovCover.title = canRefreshCover ? "Обновить обложку с плеера" : "";
+  ovCover.setAttribute("aria-label", canRefreshCover ? "Обновить обложку с плеера" : "Обложка");
+  // Пока очередь активна, её режимы (включая «Вперемешку») принадлежат
+  // очереди; R1 в это время принудительно в «подряд». Вне очереди кнопка
+  // показывает и меняет режим самого плеера.
+  const modeId = (s.queue && s.queue.owner)
+    ? queueMode(s.queue) : (s.play_mode || 1);
   const mode = MODES[modeId] || MODES[1];
   for (const id of ["btn-mode", "ov-mode"]) {
     $(id).querySelector("use").setAttribute("href", "#" + mode[1]);
     $(id).setAttribute("aria-label", "Режим: " + mode[0]);
+    $(id).title = (s.queue && s.queue.owner)
+      ? "Режим очереди: " + mode[0] : "Режим плеера: " + mode[0];
   }
 
   const vmax = d.max_volume || 100;
@@ -973,8 +1057,10 @@ function render(s) {
   if (s.progress != null && (s.progress !== prev.progress || s.progress_at !== prev.progress_at)) {
     posBase = s.progress; posAt = performance.now();
   }
-  if (s.cover_version !== prev.cover_version || linked !== prev.connected ||
-      s.uuid !== prev.uuid ||
+  const coverChanged = s.cover_version !== prev.cover_version ||
+    s.uuid !== prev.uuid || linked !== prev.connected;
+  if (coverChanged) refreshCovers();
+  if (coverChanged ||
       (m.album || "") !== ((prev.meta || {}).album || "") ||
       (m.title || "") !== ((prev.meta || {}).title || "")) updateCover();
   if (s.play_error && s.play_error !== lastPlayError && lastPlayError !== null) {
@@ -1051,7 +1137,7 @@ function tryCoverChain(chain, i, token) {
     $("ov-bg").style.backgroundImage = "";
     return;
   }
-  const url = chain[i], probe = new Image();
+  const url = coverUrl(chain[i]), probe = new Image();
   probe.onload = () => {
     if (token !== coverGeneration) return;
     for (const id of ["np-cover", "ov-cover"]) {
@@ -1100,7 +1186,8 @@ $("btn-play").onclick = $("ov-play").onclick = () => control("toggle");
 $("btn-prev").onclick = $("ov-prev").onclick = () => control("prev");
 $("btn-next").onclick = $("ov-next").onclick = () => control("next");
 $("btn-mode").onclick = $("ov-mode").onclick = () => {
-  const cur = (S.queue && S.queue.shuffle) ? 4 : (S.play_mode || 1);
+  const q = S.queue;
+  const cur = (q && q.owner) ? queueMode(q) : (S.play_mode || 1);
   control("mode", (cur % 4) + 1);
 };
 
@@ -1243,7 +1330,12 @@ $("np-fav").onclick = toggleFavourite;
 /* ---- клиентская очередь: R1 получает только play_uuid на конкретный трек ---- */
 const QUEUE_VIEW = "queue";
 function queueState() {
-  return S.queue || { items: null, pos: -1, owner: false, count: 0, version: -1 };
+  return S.queue || { items: null, pos: -1, owner: false, count: 0, version: -1, mode: 1 };
+}
+function queueMode(q) {
+  if (!q) return 1;
+  if (q.mode != null) return q.mode;
+  return q.shuffle ? 4 : 1;
 }
 function queueSignature(q) {
   q = q || {};
@@ -1293,9 +1385,11 @@ async function queueAdd(items, position) {
     const r = await queueApi({ action: "add", items: list, position });
     if (!r.ok) return toast("Не удалось добавить в очередь");
     if (position === "next") {
+      const prefix = queueState().owner ? "Следующими: " : "В очередь (следующими): ";
       toast(list.length > 1
-        ? "Следующими: " + list.length + " " + plural(list.length, "трек", "трека", "треков")
-        : "Следующим: " + (list[0].name || "трек"));
+        ? prefix + list.length + " " + plural(list.length, "трек", "трека", "треков")
+        : (queueState().owner ? "Следующим: " : "В очередь (следующим): ") +
+          (list[0].name || "трек"));
     } else {
       toast("В очередь: " + list.length + " " + plural(list.length, "трек", "трека", "треков"));
     }
@@ -1307,7 +1401,10 @@ async function queueAddList(uri, position) {
     toast("Добавляю в очередь…");
     const r = await queueApi({ action: "add_list", uri, position });
     if (!r.ok) return toast("Не удалось добавить в очередь");
-    toast(position === "next" ? "Добавлено следующими" : "Добавлено в очередь");
+    const active = queueState().owner;
+    toast(position === "next"
+      ? (active ? "Добавлено следующими" : "Добавлено в очередь (следующими)")
+      : "Добавлено в очередь");
   } catch (e) { toast(e.message); }
 }
 let queueRandomBusy = false;
@@ -1339,7 +1436,10 @@ async function queueClear() {
   catch (e) { toast(e.message); }
 }
 async function queueMove(id, to) {
-  try { await queueApi({ action: "move", id, to }); }
+  try {
+    const r = await queueApi({ action: "move", id, to });
+    if (!r.ok && r.error) toast(r.error);
+  }
   catch (e) { toast(e.message); }
 }
 function catalogQueueItem(track, album) {
@@ -1430,7 +1530,7 @@ function showQueueItemMenu(e, item, index) {
 function queueRow(item, index, q) {
   const li = document.createElement("li");
   li.className = "qitem";
-  li.draggable = true;
+  li.draggable = !q.shuffle;
   const current = q.owner && index === q.pos;
   const row = document.createElement("div");
   row.className = "qrow" + (current ? " current" : "");
@@ -1439,6 +1539,7 @@ function queueRow(item, index, q) {
   grip.className = "qdrag";
   grip.setAttribute("aria-hidden", "true");
   grip.textContent = "⋮⋮";
+  if (q.shuffle) grip.title = "В режиме «Вперемешку» порядок задаёт случай";
 
   const main = document.createElement("button");
   main.type = "button";
@@ -1478,6 +1579,7 @@ function queueRow(item, index, q) {
   del.onclick = (e) => { e.stopPropagation(); queueRemove(item.id); };
 
   li.addEventListener("dragstart", (e) => {
+    if (q.shuffle) { e.preventDefault(); return; }
     li.classList.add("dragging");
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", String(item.id));
@@ -1522,10 +1624,11 @@ function scrollQueueToCurrent(q) {
 }
 function renderQueueView(opts) {
   const q = queueState();
+  const qMode = MODES[queueMode(q)] || MODES[1];
   $("view-title").textContent = "Очередь";
   $("view-count").textContent = q.count
     ? q.count + " " + plural(q.count, "трек", "трека", "треков") +
-      (q.owner ? " · очередь играет" : "")
+      (q.owner ? " · очередь играет · " + qMode[0] : " · не играет")
     : "";
   const acts = $("view-actions");
   acts.replaceChildren();
@@ -1534,10 +1637,10 @@ function renderQueueView(opts) {
     rnd.disabled = !S.connected;
     acts.append(rnd);
   }
-  if (q.count && !q.owner && q.pos >= 0 && q.pos + 1 < q.count) {
-    // Очередь восстановлена после перезапуска, но R1 уже ушёл дальше:
-    // продолжаем со следующего трека, а не с начала списка.
-    const resume = actBtn("Продолжить", () => queuePlay(q.pos + 1));
+  if (q.count && !q.owner && q.pos >= 0) {
+    // Очередь восстановлена после перезапуска, но R1 играет другое:
+    // продолжаем со следующего трека сохранённого курсора (по кругу).
+    const resume = actBtn("Продолжить", () => queuePlay((q.pos + 1) % q.count));
     resume.disabled = !S.connected;
     acts.append(resume);
   }
@@ -1582,6 +1685,45 @@ $("np-titles").onclick = openOverlay;
 $("btn-close").onclick = () => setOverlay(false);
 $("ov-title").onclick = openTrackTarget;
 $("ov-artist").onclick = openTrackArtist;
+
+/* ---- обновление обложки с плеера по клику в развёрнутом плеере ---- */
+let playCoverBusy = false, playCoverAt = 0;
+async function refreshPlayCover() {
+  if (!S.connected || !S.uuid || S.play_state !== 1) return;
+  if (playCoverBusy || Date.now() - playCoverAt < 1200) return;   // без спама
+  playCoverBusy = true;
+  const btn = $("ov-cover");
+  const before = S.cover_version;
+  const uuid = S.uuid;
+  btn.classList.add("busy");
+  btn.setAttribute("aria-busy", "true");
+  toast("Запрашиваю обложку с плеера…");
+  try {
+    const r = await api("/api/control", { cmd: "refresh" });
+    if (S.uuid !== uuid) return;                 // трек успел смениться
+    if (!r.ok) { toast("Не удалось обновить обложку"); return; }
+    if (!r.updated && S.cover_version === before) {
+      toast("Плеер не прислал новую обложку");
+      return;
+    }
+    /* Снимок состояния с новой cover_version обычно приходит вместе с
+       ответом; дожидаемся его, чтобы не хвалиться раньше перерисовки. */
+    const until = Date.now() + 1500;
+    while (S.cover_version === before && Date.now() < until) {
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    if (S.uuid === uuid && S.cover_version !== before) toast("Обложка обновлена");
+    else if (S.uuid === uuid) toast("Обложка получена с плеера");
+  } catch (e) {
+    toast(e.message || "Не удалось обновить обложку");
+  } finally {
+    playCoverBusy = false;
+    playCoverAt = Date.now();
+    btn.classList.remove("busy");
+    btn.removeAttribute("aria-busy");
+  }
+}
+$("ov-cover").onclick = refreshPlayCover;
 $("overlay").addEventListener("click", (e) => { if (e.target === $("overlay")) setOverlay(false); });
 
 /* ---- подключение ---- */
@@ -1837,6 +1979,9 @@ function catalogCard(o) {
   }
   return b;
 }
+function catalogArtistUri(artist) {
+  return "2#1@[03]" + artist.name;
+}
 function catalogArtistCard(artist) {
   const tracks = catalog.tracks.filter((t) => t.artist_key === artist.key);
   return catalogCard({
@@ -1845,7 +1990,7 @@ function catalogArtistCard(artist) {
          " · " + artist.tracks + " " + plural(artist.tracks, "трек", "трека", "треков"),
     cover: artistCover(artist),
     onClick: () => pushCatalogArtist(artist),
-    onPlay: () => { if (tracks[0]) playCatalogTrack(tracks[0]); },
+    onPlay: () => play({ uri: catalogArtistUri(artist), index: 0 }),
     onQueue: (position) => queueAdd(catalogQueueItems(tracks), position),
   });
 }
@@ -1870,8 +2015,9 @@ async function playCatalogTrack(track, album, shuffle) {
   // URI альбома нужен, чтобы в очередь плеера встал весь альбом; без имени
   // устройства надёжнее общий список песен, чем несуществующий альбом.
   const uri = (al && al.device) ? ("2#1@[05]" + al.device) : "1#1@[01]";
-  if (shuffle) await control("mode", 4);
-  await play({ uri, uuid: track.uuid });
+  const body = { uri, uuid: track.uuid };
+  if (shuffle) body.mode = 4;
+  await play(body);
 }
 function catalogTrackRow(track, i, album) {
   const li = document.createElement("li"), b = document.createElement("button");
@@ -1938,10 +2084,13 @@ function renderCatalogView(v) {
     $("view-count").textContent = artist.tracks + " " +
       plural(artist.tracks, "трек", "трека", "треков") + " · " + albums.length + " " +
       plural(albums.length, "альбом", "альбома", "альбомов");
-    acts.append(actBtn("Слушать", () => { if (tracks[0]) playCatalogTrack(tracks[0]); }));
+    acts.append(actBtn("Слушать", () => {
+      if (tracks.length) play({ uri: catalogArtistUri(artist), index: 0 });
+    }));
     acts.append(actBtn("Вперемешку", () => {
-      const t = randomItem(tracks);
-      if (t) playCatalogTrack(t, null, true);
+      if (!tracks.length) return;
+      play({ uri: catalogArtistUri(artist),
+             index: Math.floor(Math.random() * tracks.length), mode: 4 });
     }, true));
     acts.append(actBtn("В очередь", () => queueAdd(catalogQueueItems(tracks), "end"), true));
     for (const album of albums) grid.append(catalogAlbumCard(album, true));
@@ -1955,8 +2104,8 @@ function renderCatalogView(v) {
       plural(tracks.length, "трек", "трека", "треков") + " · " + album.artist;
     acts.append(actBtn("Слушать", () => { if (tracks[0]) playCatalogTrack(tracks[0], album); }));
     acts.append(actBtn("Вперемешку", () => {
-      const t = randomItem(tracks);
-      if (t) playCatalogTrack(t, album, true);
+      if (!tracks.length) return;
+      playCatalogTrack(randomItem(tracks), album, true);
     }, true));
     acts.append(actBtn("В очередь", () => queueAdd(catalogQueueItems(tracks, album), "end"), true));
     tracks.forEach((track, i) => rows.append(catalogTrackRow(track, i, album)));
@@ -2030,12 +2179,13 @@ function childUri(uri, it) {
   return (+uri[0] + 1) + "#1" + uri.slice(3) + it.name;
 }
 
-/* «Вперемешку»: включаем shuffle и стартуем со случайного трека, а не с первого */
-async function shuffleList(v) {
+/* «Вперемешку»: включаем shuffle плеера и стартуем со случайного трека, а не
+   с первого. Режим уходит в одном /api/play, чтобы очередь успела
+   выключиться и не перехватила смену режима. */
+function shuffleList(v) {
   const total = v.size || v.items.length;
   if (!total) return;
-  await control("mode", 4);
-  play({ uri: v.uri, index: Math.floor(Math.random() * total) });
+  play({ uri: v.uri, index: Math.floor(Math.random() * total), mode: 4 });
 }
 
 function randomItem(items) {
@@ -2279,7 +2429,7 @@ async function play(body) {
 }
 
 function markPlaying() {
-  for (const b of document.querySelectorAll(".row[data-uuid]")) {
+  for (const b of document.querySelectorAll(".row[data-uuid]:not(.qmain)")) {
     const on = !!S.uuid && b.dataset.uuid === S.uuid;
     b.classList.toggle("playing", on);
     const idx = b.querySelector(".idx");

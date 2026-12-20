@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -293,20 +294,21 @@ class QueueTests(unittest.TestCase):
                          ["u1", "ux", "u2"])
         self.assertTrue(snapshot["owner"])
 
-    def test_next_releases_queue_after_last_item(self):
+    def test_next_at_last_wraps_queue(self):
         queue = self.make_queue()
         queue.play_index(0)
 
         self.assertEqual(queue.next_item()["uuid"], "u2")
-        self.assertIsNone(queue.next_item())
-        self.assertFalse(queue.snapshot()["owner"])
+        self.assertEqual(queue.next_item()["uuid"], "u1")
+        self.assertTrue(queue.snapshot()["owner"])
+        self.assertEqual(queue.snapshot()["pos"], 0)
 
-    def test_prev_at_first_keeps_queue_armed(self):
+    def test_prev_at_first_wraps_to_last(self):
         queue = self.make_queue()
         queue.play_index(0)
 
-        self.assertIsNone(queue.prev_item())
-        self.assertEqual(queue.snapshot()["pos"], -1)
+        self.assertEqual(queue.prev_item()["uuid"], "u2")
+        self.assertEqual(queue.snapshot()["pos"], 1)
         self.assertTrue(queue.snapshot()["owner"])
         self.assertEqual(queue.next_item()["uuid"], "u1")
 
@@ -421,24 +423,18 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(queue.tick(StalePlayer()))    # прогресс ещё старый
         self.assertEqual(queue.snapshot()["pos"], 1)
 
-    def test_next_after_dormant_queue_fires_at_foreign_track_end(self):
+    def test_add_next_on_dormant_queue_only_fills_list(self):
         queue = self.make_queue()
-        queue.play_index(1)            # очередь играла u2
-        queue.deactivate()             # пользователь включил сторонний трек
+        queue.play_index(0)
+        queue.deactivate()             # очередь выключена, курсор сохранён
+
         queue.add([{"uuid": "ux", "name": "Next", "uri": "x"}], "next")
-        played = []
 
-        class FakePlayer:
-            def snapshot(self):
-                return {"uuid": "foreign", "play_state": 1, "progress": 1000,
-                        "progress_at": time.time(), "meta": {"duration": 1200}}
-
-            def play(self, body, from_queue=False):
-                played.append(body)
-                return {"ok": True}
-
-        self.assertTrue(queue.tick(FakePlayer()))
-        self.assertEqual(played[0]["uuid"], "ux")
+        snapshot = queue.full()
+        self.assertEqual([item["uuid"] for item in snapshot["items"]],
+                         ["u1", "ux", "u2"])
+        self.assertEqual(snapshot["pos"], 0)
+        self.assertFalse(snapshot["owner"])
 
     def test_shuffle_reorders_upcoming_and_restores_original(self):
         queue = server.Queue(lead_ms=300)
@@ -512,7 +508,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(order[:3], ["u1", "u6", "u5"])
         self.assertEqual(sorted(order[3:]), ["u2", "u3", "u4"])
 
-
+    def test_move_current_track_keeps_cursor_on_it(self):
         queue = server.Queue(lead_ms=300)
         queue.add([{"uuid": "u1", "name": "One"},
                    {"uuid": "u2", "name": "Two"},
@@ -528,6 +524,447 @@ class QueueTests(unittest.TestCase):
         self.assertEqual([it["uuid"] for it in snapshot["items"]],
                          ["u1", "u3", "u2"])
         self.assertEqual(queue.prev_item()["uuid"], "u3")   # шаг назад по новому порядку
+
+    def test_clear_resets_queue_mode_order_and_pending(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)
+        self.assertTrue(queue.full()["shuffle"])
+
+        queue.clear()
+
+        snapshot = queue.full()
+        self.assertEqual(snapshot["count"], 0)
+        self.assertEqual(snapshot["pos"], -1)
+        self.assertFalse(snapshot["owner"])
+        self.assertEqual(snapshot["mode"], 1)
+        self.assertFalse(snapshot["shuffle"])
+        self.assertIsNone(queue.saved_order)
+        self.assertIsNone(queue.pending)
+
+        queue.add([{"uuid": "ux", "name": "Next"}], "next")
+        self.assertFalse(queue.full()["owner"])   # добавление не запускает очередь
+
+    def test_queue_modes_cycle_without_touching_shuffle_history(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 7)], "end")
+        queue.play_index(0)
+        queue.note_uuid("u1")
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            self.assertTrue(queue.set_mode(4))
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u6", "u5", "u4", "u3", "u2"])
+        self.assertEqual(queue.full()["mode"], 4)
+
+        self.assertTrue(queue.set_mode(2))        # выходим из шаффла в повтор всех
+        self.assertEqual(queue.full()["mode"], 2)
+        self.assertFalse(queue.full()["shuffle"])
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u2", "u3", "u4", "u5", "u6"])
+        self.assertIsNone(queue.saved_order)
+
+        self.assertTrue(queue.set_mode(3))        # повтор текущего
+        self.assertEqual(queue.full()["mode"], 3)
+        self.assertEqual(queue.next_item(auto=True)["uuid"], "u1")
+        self.assertEqual(queue.full()["pos"], 0)
+        self.assertEqual(queue.next_item()["uuid"], "u2")   # ручной next идёт дальше
+        self.assertEqual(queue.full()["pos"], 1)
+
+    def test_shuffle_history_survives_repeated_mode_switches(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 6)], "end")
+        queue.play_index(0)
+        queue.note_uuid("u1")
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_mode(4)                     # u1, u5, u4, u3, u2
+            self.assertEqual(queue.next_item()["uuid"], "u5")
+            self.assertEqual(queue.next_item()["uuid"], "u4")
+            queue.set_mode(1)                     # хвост в исходном порядке
+            order = [it["uuid"] for it in queue.full()["items"]]
+            self.assertEqual(order, ["u1", "u5", "u4", "u2", "u3"])
+            queue.set_mode(2)
+            queue.set_mode(3)
+            queue.set_mode(4)                     # снова только непрослушанный хвост
+            order = [it["uuid"] for it in queue.full()["items"]]
+            self.assertEqual(order[:3], ["u1", "u5", "u4"])
+            self.assertEqual(sorted(order[3:]), ["u2", "u3"])
+            self.assertEqual(queue.next_item()["uuid"], "u3")
+            queue.set_mode(1)
+            self.assertEqual(queue.next_item()["uuid"], "u2")
+            # Ни один уже сыгранный трек не вернулся в предстоящие.
+            self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                             ["u1", "u5", "u4", "u3", "u2"])
+
+    def test_shuffle_start_new_cycle_without_repeats(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 5)], "end")
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_mode(4)
+            seen = ["u1"]
+            for _ in range(3):
+                seen.append(queue.next_item()["uuid"])
+        self.assertEqual(sorted(seen), ["u1", "u2", "u3", "u4"])
+        self.assertEqual(queue.full()["pos"], 3)
+
+    def test_prev_wrap_restores_canonical_order(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 5)], "end")
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)           # u1, u4, u3, u2
+        queue.play_index(1)                   # u4
+        queue.set_shuffle(False)              # u1, u4, u2, u3
+        self.assertEqual(queue.prev_item()["uuid"], "u1")
+
+        self.assertEqual(queue.prev_item()["uuid"], "u4")
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u2", "u3", "u4"])
+        self.assertEqual(queue.full()["pos"], 3)
+        self.assertIsNone(queue.saved_order)
+
+    def test_shuffle_restores_original_order_on_next_cycle(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 7)], "end")
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)           # u1, u6, u5, u4, u3, u2
+        queue.play_index(1)                   # сыграли u6
+        queue.play_index(2)                   # сыграли u5
+        queue.set_shuffle(False)
+
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u6", "u5", "u2", "u3", "u4"])
+        self.assertIsNotNone(queue.saved_order)
+        self.assertEqual(queue.next_item()["uuid"], "u2")
+        self.assertEqual(queue.next_item()["uuid"], "u3")
+        self.assertEqual(queue.next_item()["uuid"], "u4")
+        # Круг закончился — список и курсор возвращаются к исходному порядку.
+        self.assertEqual(queue.next_item()["uuid"], "u1")
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u2", "u3", "u4", "u5", "u6"])
+        self.assertEqual(queue.full()["pos"], 0)
+        self.assertIsNone(queue.saved_order)
+        self.assertEqual(queue.next_item()["uuid"], "u2")
+
+    def test_shuffle_cycle_wrap_then_off_restores_canonical_order(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 6)], "end")
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)           # u1, u5, u4, u3, u2
+            for expected in ("u5", "u4", "u3", "u2"):
+                self.assertEqual(queue.next_item()["uuid"], expected)
+            # Зацикливание в шаффле начинает новый перемешанный круг.
+            self.assertEqual(queue.next_item()["uuid"], "u1")
+            self.assertEqual(queue.full()["pos"], 0)
+            self.assertTrue(queue.set_shuffle(False))
+
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u2", "u3", "u4", "u5"])
+        self.assertIsNone(queue.saved_order)
+        self.assertEqual(queue.next_item()["uuid"], "u2")
+
+    def test_queue_mutations_keep_canonical_order_for_restore(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 5)], "end")
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)           # u1, u4, u3, u2
+        queue.play_index(1)                   # u4
+        queue.set_shuffle(False)              # u1, u4, u2, u3
+        saved = list(queue.saved_order)
+
+        queue.add([{"uuid": "ux", "name": "X"}], "end")
+        self.assertEqual(queue.saved_order, saved + [queue.items[-1]["id"]])
+        queue.add([{"uuid": "uy", "name": "Y"}], "next")
+        current_id = queue.items[queue.pos]["id"]
+        self.assertEqual(queue.saved_order.index(current_id) + 1,
+                         queue.saved_order.index(queue.items[queue.pos + 1]["id"]))
+        uy_id = queue.items[queue.pos + 1]["id"]
+        queue.remove(uy_id)
+        self.assertEqual(queue.saved_order, saved + [queue.items[-1]["id"]])
+        ux_id = queue.items[-1]["id"]
+        queue.move(ux_id, 0)
+        self.assertEqual(queue.saved_order[0], ux_id)
+        # На новом круге порядок с учётом правок снова единый.
+        queue.play_index(len(queue.items) - 1)
+        self.assertEqual(queue.next_item()["uuid"], "ux")
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["ux", "u1", "u2", "u3", "u4"])
+        self.assertIsNone(queue.saved_order)
+
+    def test_move_in_restored_tail_keeps_canonical_order_consistent(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 5)], "end")
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)           # u1, u4, u3, u2
+        queue.play_index(1)                   # u4
+        queue.set_shuffle(False)              # u1, u4, u2, u3
+        items = queue.full()["items"]
+        u3_id, u2_id = items[3]["id"], items[2]["id"]
+
+        self.assertTrue(queue.move(u3_id, 2))  # u1, u4, u3, u2
+        self.assertEqual(queue.saved_order,
+                         [items[0]["id"], u3_id, u2_id, items[1]["id"]])
+        self.assertEqual(queue.next_item()["uuid"], "u3")
+        self.assertEqual(queue.next_item()["uuid"], "u2")
+        # После границы круга исходный порядок уже учитывает перестановку.
+        self.assertEqual(queue.next_item()["uuid"], "u1")
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u3", "u2", "u4"])
+
+    def test_reshuffle_pending_keeps_canonical_order(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 5)], "end")
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)           # u1, u4, u3, u2
+        queue.add([{"uuid": "ux", "name": "X"},
+                   {"uuid": "uy", "name": "Y"}], "end")
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            self.assertTrue(queue.reshuffle_pending())
+        # Хвост перемешан, исходный порядок сохранён целиком.
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]][0], "u1")
+        self.assertEqual(sorted(it["uuid"] for it in queue.full()["items"]),
+                         ["u1", "u2", "u3", "u4", "ux", "uy"])
+        self.assertEqual(queue.full()["mode"], 4)
+        self.assertIsNotNone(queue.saved_order)
+
+        queue.set_mode(1)
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u2", "u3", "u4", "ux", "uy"])
+        self.assertIsNone(queue.saved_order)
+
+    def test_move_is_rejected_while_shuffle_active(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 4)], "end")
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)
+        order = [it["uuid"] for it in queue.full()["items"]]
+        self.assertEqual(order, ["u1", "u3", "u2"])
+        item_id = queue.full()["items"][1]["id"]
+
+        self.assertFalse(queue.move(item_id, 0))
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]], order)
+
+    def test_manual_change_during_pending_cancels_transition(self):
+        queue = self.make_queue()
+        queue.play_index(1)            # ждём u2
+        queue.note_uuid("foreign")     # пользователь сам переключил плеер
+        self.assertFalse(queue.snapshot()["owner"])
+        self.assertIsNone(queue.pending)
+        played = []
+
+        class FakePlayer:
+            def snapshot(self):
+                return {"uuid": "foreign", "play_state": 1, "progress": 1000,
+                        "progress_at": time.time(), "meta": {"duration": 1200}}
+
+            def play(self, body, from_queue=False):
+                played.append(body)
+                return {"ok": True}
+
+        self.assertFalse(queue.tick(FakePlayer()))
+        self.assertEqual(played, [])
+
+    def test_pending_timeout_does_not_start_next_over_foreign(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+        queue.next_item()              # ждём u2, но на плеере оказался чужой трек
+        queue.pending["until"] = time.time() - 1
+        played = []
+
+        class FakePlayer:
+            def snapshot(self):
+                return {"uuid": "foreign", "play_state": 1, "progress": 1000,
+                        "progress_at": time.time(), "meta": {"duration": 1200}}
+
+            def play(self, body, from_queue=False):
+                played.append(body)
+                return {"ok": True}
+
+        self.assertFalse(queue.tick(FakePlayer()))
+        self.assertFalse(queue.snapshot()["owner"])
+        self.assertEqual(played, [])
+
+    def test_pending_expects_target_and_ignores_only_previous_track(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+        queue.next_item()              # цель u2, прошлый u1
+        queue.note_uuid("u1")          # запоздавший сигнал прошлого трека
+        self.assertEqual(queue.snapshot()["pos"], 1)
+        self.assertIsNotNone(queue.pending)
+        queue.note_uuid("u2")          # цель подтверждена
+        self.assertIsNone(queue.pending)
+        self.assertTrue(queue.snapshot()["owner"])
+
+    def test_removed_current_track_keeps_detached_uuid_as_origin(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u1", "name": "One"},
+                   {"uuid": "u2", "name": "Two"},
+                   {"uuid": "u3", "name": "Three"}], "end")
+        queue.play_index(1)            # ждём u2
+        queue.note_uuid("u2")          # u2 играет
+        current = queue.full()["items"][1]
+        queue.remove(current["id"])
+
+        self.assertEqual(queue.detached_uuid, "u2")
+        self.assertEqual(queue.snapshot()["pos"], 0)
+
+        nxt = queue.next_item()        # шаг вперёд — u3, а не предшественник u1
+        self.assertEqual(nxt["uuid"], "u3")
+        self.assertEqual(queue.pending["from"], "u2")
+        self.assertIsNone(queue.pending["from_id"])
+        queue.note_uuid("u2")          # запоздавший сигнал удалённого трека
+        self.assertIsNotNone(queue.pending)
+        self.assertTrue(queue.snapshot()["owner"])
+        queue.note_uuid("u3")          # цель подтверждена
+        self.assertIsNone(queue.pending)
+        self.assertIsNone(queue.detached_uuid)
+        self.assertTrue(queue.snapshot()["owner"])
+
+    def test_removed_current_track_prev_steps_back_from_predecessor(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u1", "name": "One"},
+                   {"uuid": "u2", "name": "Two"},
+                   {"uuid": "u3", "name": "Three"}], "end")
+        queue.play_index(1)
+        queue.note_uuid("u2")
+        queue.remove(queue.full()["items"][1]["id"])
+
+        prev = queue.prev_item()
+        self.assertEqual(prev["uuid"], "u1")
+        self.assertEqual(queue.pending["from"], "u2")
+        self.assertIsNone(queue.pending["from_id"])
+
+    def test_tick_with_detached_track_uses_deleted_uuid_as_origin(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u1", "name": "One", "uri": "a"},
+                   {"uuid": "u2", "name": "Two", "uri": "b"},
+                   {"uuid": "u3", "name": "Three", "uri": "c"}], "end")
+        queue.play_index(1)
+        queue.note_uuid("u2")
+        queue.remove(queue.full()["items"][1]["id"])   # играет удалённый u2
+
+        class FakePlayer:
+            def __init__(self, uuid):
+                self.uuid = uuid
+                self.played = []
+
+            def snapshot(self):
+                return {"uuid": self.uuid, "play_state": 1, "progress": 1000,
+                        "progress_at": time.time(),
+                        "meta": {"duration": 1200}}
+
+            def play(self, body, from_queue=False):
+                self.played.append(body)
+                return {"ok": True}
+
+        player = FakePlayer("u2")
+        self.assertTrue(queue.tick(player))
+        self.assertEqual(player.played[0]["uuid"], "u3")
+        self.assertEqual(queue.pending["from"], "u2")
+        self.assertIsNone(queue.pending["from_id"])
+        self.assertEqual(queue.detached_uuid, "u2")
+
+        # Пока плеер ещё на удалённом треке, ожидание не сбрасывается.
+        self.assertFalse(queue.tick(player))
+        self.assertIsNotNone(queue.pending)
+        self.assertTrue(queue.snapshot()["owner"])
+        self.assertEqual(queue.detached_uuid, "u2")
+
+        player.uuid = "u3"
+        self.assertFalse(queue.tick(player))
+        self.assertIsNone(queue.pending)
+        self.assertIsNone(queue.detached_uuid)
+
+    def test_note_detached_uuid_without_pending_keeps_owner(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u1", "name": "One"},
+                   {"uuid": "u2", "name": "Two"},
+                   {"uuid": "u3", "name": "Three"}], "end")
+        queue.play_index(1)
+        queue.note_uuid("u2")
+        queue.remove(queue.full()["items"][1]["id"])
+
+        queue.note_uuid("u2")          # подтверждение всё ещё играющего u2
+        self.assertTrue(queue.snapshot()["owner"])
+        self.assertEqual(queue.detached_uuid, "u2")
+        self.assertEqual(queue.snapshot()["pos"], 0)
+
+    def test_removing_cursor_does_not_overwrite_detached_uuid(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u1", "name": "One"},
+                   {"uuid": "u2", "name": "Two"},
+                   {"uuid": "u3", "name": "Three"}], "end")
+        queue.play_index(1)
+        queue.note_uuid("u2")
+        queue.remove(queue.full()["items"][1]["id"])   # detached u2, курсор на u1
+        cursor = queue.full()["items"][0]
+        queue.remove(cursor["id"])                     # удалили предшественника
+
+        self.assertEqual(queue.snapshot()["pos"], -1)
+        self.assertEqual(queue.detached_uuid, "u2")
+        self.assertTrue(queue.snapshot()["owner"])
+        nxt = queue.next_item()
+        self.assertEqual(nxt["uuid"], "u3")
+        self.assertEqual(queue.pending["from"], "u2")
+        self.assertIsNone(queue.pending["from_id"])
+
+    def test_unknown_queue_mode_is_rejected(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+        self.assertFalse(queue.set_mode(0))
+        self.assertFalse(queue.set_mode(9))
+        self.assertFalse(queue.set_mode("bogus"))
+        self.assertEqual(queue.full()["mode"], 1)
+        self.assertTrue(queue.lock_device(99))
+        self.assertEqual(queue.restore_device_mode(), 1)
+        self.assertEqual(queue.set_mode(1), False)
+
+    def test_control_rejects_unknown_mode(self):
+        class FakeLink:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, act, args=None, wait=3.0, with_sig=False):
+                self.calls.append(act)
+                return [1]
+
+        player = server.Player(server.Hub())
+        player.auto_reconnect = False
+        player.link = FakeLink()
+        with self.assertRaises(ValueError):
+            player.control("mode", 9)
+        with self.assertRaises(ValueError):
+            player.control("mode", "x")
+        self.assertEqual(player.link.calls, [])
 
 
 class QueuePersistenceTests(unittest.TestCase):
@@ -561,6 +998,175 @@ class QueuePersistenceTests(unittest.TestCase):
             self.assertTrue(actual["shuffle"])
             self.assertEqual(restored.next_item()["uuid"],
                              expected["items"][2]["uuid"])
+
+    def test_partial_shuffle_restore_survives_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                       for i in range(1, 5)], "end")
+            queue.play_index(0)
+            with mock.patch.object(server.random, "shuffle",
+                                   lambda items: items.reverse()):
+                queue.set_shuffle(True)       # u1, u4, u3, u2
+            queue.play_index(1)               # u4
+            queue.set_shuffle(False)          # u1, u4, u2, u3
+            self.assertIsNotNone(queue.saved_order)
+            self.assertTrue(queue.flush())
+
+            restored = server.Queue(lead_ms=300, path=path)
+            self.assertTrue(restored.load())
+            self.assertEqual(restored.full()["mode"], 1)
+            self.assertEqual([it["uuid"] for it in restored.full()["items"]],
+                             ["u1", "u4", "u2", "u3"])
+            self.assertEqual(restored.full()["pos"], 1)
+            self.assertEqual(restored.saved_order, [1, 2, 3, 4])
+
+            self.assertEqual(restored.next_item()["uuid"], "u2")
+            self.assertEqual(restored.next_item()["uuid"], "u3")
+            self.assertEqual(restored.next_item()["uuid"], "u1")
+            self.assertEqual([it["uuid"] for it in restored.full()["items"]],
+                             ["u1", "u2", "u3", "u4"])
+            self.assertEqual(restored.full()["pos"], 0)
+            self.assertIsNone(restored.saved_order)
+
+    def test_shuffle_mode_without_saved_order_restores_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            raw = {
+                "version": 2,
+                "items": [
+                    {"id": 1, "uuid": "u1", "name": "One"},
+                    {"id": 2, "uuid": "u2", "name": "Two"},
+                ],
+                "pos": 0, "owner": True, "mode": 4, "seq": 2,
+            }
+            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+            restored = server.Queue(lead_ms=300, path=path)
+            self.assertTrue(restored.load())
+            self.assertEqual(restored.full()["mode"], 4)
+            self.assertEqual(restored.saved_order, [1, 2])
+            self.assertTrue(restored.set_mode(1))
+            self.assertEqual([it["uuid"] for it in restored.full()["items"]],
+                             ["u1", "u2"])
+            self.assertIsNone(restored.saved_order)
+
+    def test_legacy_random_all_songs_queue_is_reordered_from_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            raw = {
+                "version": 2,
+                "items": [
+                    {"id": 11, "uuid": "u3", "name": "Three",
+                     "uri": "1#1@[01]", "album": ""},
+                    {"id": 12, "uuid": "u1", "name": "One",
+                     "uri": "1#1@[01]", "album": ""},
+                    {"id": 13, "uuid": "u4", "name": "Four",
+                     "uri": "1#1@[01]", "album": ""},
+                    {"id": 14, "uuid": "u2", "name": "Two",
+                     "uri": "1#1@[01]", "album": ""},
+                ],
+                "pos": 1, "owner": True, "mode": 1, "saved_order": None,
+                "seq": 14, "device_locked": True, "device_mode": 2,
+            }
+            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+            queue = server.Queue(lead_ms=300, path=path)
+            self.assertTrue(queue.load())
+            self.assertTrue(queue.needs_order_repair())
+            self.assertTrue(queue.repair_order_from_library(
+                [{"uuid": u} for u in ("u1", "u2", "u3", "u4")]))
+
+            full = queue.full()
+            self.assertEqual([it["uuid"] for it in full["items"]],
+                             ["u1", "u2", "u3", "u4"])
+            self.assertEqual(full["pos"], 0)     # курсор остался на u1
+            self.assertTrue(full["owner"])
+            self.assertTrue(queue.awaiting_confirm)
+            self.assertIsNone(queue.saved_order)
+            self.assertFalse(queue.needs_order_repair())
+            self.assertEqual(queue.next_item()["uuid"], "u2")
+
+            self.assertTrue(queue.flush())
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["order_version"], 2)
+            # После перезапуска старую очередь уже не перепроверяем.
+            restored = server.Queue(lead_ms=300, path=path)
+            restored.load()
+            self.assertFalse(restored.needs_order_repair())
+
+    def test_legacy_shuffle_queue_restores_canonical_saved_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            raw = {
+                "version": 2,
+                "items": [
+                    {"id": 11, "uuid": "u3", "name": "Three",
+                     "uri": "1#1@[01]", "album": ""},
+                    {"id": 12, "uuid": "u1", "name": "One",
+                     "uri": "1#1@[01]", "album": ""},
+                    {"id": 13, "uuid": "u4", "name": "Four",
+                     "uri": "1#1@[01]", "album": ""},
+                    {"id": 14, "uuid": "u2", "name": "Two",
+                     "uri": "1#1@[01]", "album": ""},
+                ],
+                "pos": 0, "owner": True, "mode": 4,
+                "saved_order": [11, 12, 13, 14], "seq": 14,
+            }
+            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+            queue = server.Queue(lead_ms=300, path=path)
+            self.assertTrue(queue.load())
+            self.assertTrue(queue.needs_order_repair())
+            self.assertTrue(queue.repair_order_from_library(
+                [{"uuid": u} for u in ("u1", "u2", "u3", "u4")]))
+            self.assertEqual(queue.saved_order, [12, 14, 11, 13])
+            self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                             ["u3", "u1", "u4", "u2"])
+            self.assertTrue(queue.set_mode(1))
+            self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                             ["u3", "u1", "u2", "u4"])
+
+    def test_new_or_non_library_queue_is_not_marked_for_repair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            raw = {
+                "version": 2, "order_version": 2,
+                "items": [
+                    {"id": 1, "uuid": "u1", "name": "One",
+                     "uri": "1#1@[01]", "album": ""},
+                    {"id": 2, "uuid": "u2", "name": "Two",
+                     "uri": "1#1@[01]", "album": ""},
+                ],
+                "pos": 0, "owner": False, "mode": 1, "seq": 2,
+            }
+            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.load()
+            self.assertFalse(queue.needs_order_repair())
+
+            # Альбомная очередь (uri с именем альбома) — не старый add_random.
+            raw.pop("order_version")
+            raw["items"][0]["uri"] = "2#1@[05]Album"
+            raw["items"][0]["album"] = "Album"
+            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            other = server.Queue(lead_ms=300, path=path)
+            other.load()
+            self.assertFalse(other.needs_order_repair())
+
+            # Несовпадающая медиатека: очередь не трогаем.
+            raw["items"][0]["uri"] = "1#1@[01]"
+            raw["items"][0]["album"] = ""
+            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            legacy = server.Queue(lead_ms=300, path=path)
+            legacy.load()
+            self.assertTrue(legacy.needs_order_repair())
+            self.assertFalse(legacy.repair_order_from_library(
+                [{"uuid": "x%d" % i} for i in range(10)]))
+            self.assertEqual([it["uuid"] for it in legacy.full()["items"]],
+                             ["u1", "u2"])
+            self.assertFalse(legacy.needs_order_repair())
 
     def test_cleared_queue_stays_empty_after_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -655,6 +1261,87 @@ class QueuePersistenceTests(unittest.TestCase):
             self.assertTrue(restored.tick(FakePlayer()))
             self.assertEqual(played[0]["uuid"], "u2")
 
+    def test_restored_cursor_is_not_moved_to_other_track_playing_on_player(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u1", "name": "One"},
+                       {"uuid": "u2", "name": "Two"},
+                       {"uuid": "u3", "name": "Three"}], "end")
+            queue.play_index(0)            # сохранённый курсор — u1
+            queue.flush()
+
+            restored = server.Queue(lead_ms=300, path=path)
+            restored.load()
+            # Через пару дней на плеере играет другой трек из того же списка:
+            # курсор очереди должен остаться на сохранённом u1, а очередь — отпустить.
+            restored.note_uuid("u3")
+
+            self.assertFalse(restored.snapshot()["owner"])
+            self.assertEqual(restored.snapshot()["pos"], 0)
+            restored.note_uuid("u2")       # дальше статусные сигналы курсор не двигают
+            self.assertEqual(restored.snapshot()["pos"], 0)
+
+    def test_device_mode_lock_survives_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u1", "name": "One"}], "end")
+            queue.play_index(0)
+            queue.lock_device(3)           # до очереди R1 был в «повторе трека»
+            self.assertTrue(queue.flush())
+
+            restored = server.Queue(lead_ms=300, path=path)
+            restored.load()
+            self.assertEqual(restored.restore_device_mode(), 3)
+            self.assertTrue(restored.snapshot()["owner"])
+
+    def test_legacy_queue_file_migrates_shuffle_without_device_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            raw = {
+                "version": 1,
+                "items": [
+                    {"id": 1, "uuid": "u1", "name": "One"},
+                    {"id": 2, "uuid": "u2", "name": "Two"},
+                    {"id": 3, "uuid": "u3", "name": "Three"},
+                ],
+                "pos": 0,
+                "owner": True,
+                "shuffle": True,
+                "saved_order": [1, 2, 3],
+                "seq": 3,
+            }
+            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+            restored = server.Queue(lead_ms=300, path=path)
+            self.assertTrue(restored.load())
+            self.assertEqual(restored.full()["mode"], 4)
+            self.assertEqual(restored.full()["pos"], 0)
+            self.assertTrue(restored.full()["owner"])
+            self.assertFalse(restored.device_locked)
+            self.assertIsNone(restored.restore_device_mode())
+            self.assertTrue(restored.awaiting_confirm)
+            self.assertEqual([it["uuid"] for it in restored.full()["items"]],
+                             ["u1", "u2", "u3"])
+
+    def test_invalid_modes_in_file_fall_back_to_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            raw = {
+                "version": 2,
+                "items": [{"id": 1, "uuid": "u1", "name": "One"}],
+                "pos": 0, "owner": True, "mode": 9, "device_locked": True,
+                "device_mode": 42, "seq": 1,
+            }
+            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+            restored = server.Queue(lead_ms=300, path=path)
+            self.assertTrue(restored.load())
+            self.assertEqual(restored.full()["mode"], 1)
+            self.assertEqual(restored.device_mode, 1)
+            self.assertTrue(restored.device_locked)
+
 
 class PlayerCoverTests(unittest.TestCase):
     def test_previous_track_cover_is_not_served(self):
@@ -689,6 +1376,349 @@ class PlayerCoverTests(unittest.TestCase):
         self.assertEqual(player.state["cover_version"], 6)
         self.assertIsNone(player.current_cover())
 
+    def test_cover_before_meta_is_not_linked_or_saved(self):
+        player = server.Player(server.Hub())
+        player.state["uuid"] = "u1"
+        fresh = b"\xff\xd8\xff" + b"x" * 9000
+        with mock.patch.object(server, "COVERSTORE") as store, \
+                mock.patch.object(player, "_request_cover_async") as req:
+            player._on_signal(server.A_COVER, [fresh])
+
+        self.assertIsNone(player.cover)
+        self.assertIsNone(player.cover_uuid)
+        self.assertEqual(player.state["cover_version"], 0)
+        self.assertFalse(store.save_player_cover.called)
+        req.assert_called_once()
+
+    def test_cover_with_meta_is_saved_for_current_track(self):
+        player = server.Player(server.Hub())
+        meta = {"title": "Song", "artist": "Artist", "album": "Album"}
+        player.state.update(uuid="u1", meta=meta)
+        player.meta_uuid = "u1"
+        fresh = b"\xff\xd8\xff" + b"x" * 9000
+        with mock.patch.object(server, "COVERSTORE") as store:
+            player._on_signal(server.A_COVER, [fresh])
+
+        self.assertEqual(player.cover, fresh)
+        self.assertEqual(player.cover_uuid, "u1")
+        self.assertEqual(player.state["cover_version"], 1)
+        store.save_player_cover.assert_called_once_with(fresh, meta,
+                                                        uuid="u1")
+
+    def test_meta_arriving_after_cover_resaves_cover_with_new_tags(self):
+        player = server.Player(server.Hub())
+        old = {"title": "Old Song", "artist": "Old Artist", "album": "Old"}
+        player.state.update(uuid="u1", meta=old)
+        player.meta_uuid = "u1"
+        fresh = b"\xff\xd8\xff" + b"z" * 9000
+        player.cover, player.cover_uuid = fresh, "u1"
+        row = ["New Song", "New Artist", "New Album", "2020", "Rock",
+               "/music/new.flac", "", 1234, "", "", "", "", "", "", ""]
+        with mock.patch.object(server, "COVERSTORE") as store:
+            player._on_signal(server.A_META_INFO, [row])
+
+        self.assertEqual(player.state["meta"]["album"], "New Album")
+        self.assertEqual(player.state["meta"]["artist"], "New Artist")
+        store.save_player_cover.assert_called_once()
+        data, meta = store.save_player_cover.call_args[0]
+        self.assertEqual(data, fresh)
+        self.assertEqual(meta["album"], "New Album")
+        self.assertEqual(meta["title"], "New Song")
+
+    def test_unconfirmed_cover_is_not_saved(self):
+        player = server.Player(server.Hub())
+        player.state.update(uuid="u1", meta={"album": "A", "artist": "B",
+                                             "title": "T"})
+        player.cover = b"\xff\xd8\xff" + b"q" * 9000
+        player.cover_uuid = "u1"
+        player.meta_uuid = None
+        with mock.patch.object(server, "COVERSTORE") as store:
+            player._save_current_cover()
+
+        self.assertFalse(store.save_player_cover.called)
+
+    def test_stale_status_cover_does_not_overwrite_newer_signal_cover(self):
+        player = server.Player(server.Hub())
+        link = object()
+        player.link = link
+        meta = {"title": "Song", "artist": "Artist", "album": "Album"}
+        player.state.update(uuid="u1", meta=meta)
+        player.meta_uuid = "u1"
+        old_cover = b"\xff\xd8\xff" + b"O" * 9000
+        new_cover = b"\xff\xd8\xff" + b"N" * 9000
+
+        def fake_read(_link, cover=False):
+            # Пока GET в пути, сигнал приносит более свежую обложку.
+            with player.lock:
+                player.cover = new_cover
+                player.cover_uuid = "u1"
+                player._cover_epoch += 1
+                player.state["cover_version"] += 1
+            return {"uuid": "u1", "meta": meta, "_cover": old_cover}
+
+        with mock.patch.object(player, "_read_status", side_effect=fake_read), \
+                mock.patch.object(server, "COVERSTORE") as store:
+            try:
+                player.request_status(link=link, cover=True)
+            finally:
+                player.link = None
+
+        self.assertEqual(player.cover, new_cover)
+        self.assertEqual(player.state["cover_version"], 1)
+        store.save_player_cover.assert_called_once_with(new_cover, meta,
+                                                        uuid="u1")
+
+    def test_read_status_rechecks_uuid_and_meta_around_cover(self):
+        row_old = ["Old", "Artist A", "Old Album", "2020", "Rock",
+                   "/old.flac", "", 1000, "", "", "", "", "", "", ""]
+        row_new = ["New", "Artist B", "New Album", "2021", "Pop",
+                   "/new.flac", "", 2000, "", "", "", "", "", "", ""]
+        old_cover = b"\xff\xd8\xff" + b"O" * 9000
+        new_cover = b"\xff\xd8\xff" + b"N" * 9000
+
+        class RaceLink:
+            def __init__(self):
+                self.new = False
+                self.cover_calls = 0
+
+            def call(self, act, args=None, wait=3.0, with_sig=False):
+                if not with_sig:
+                    return [1]
+                if act == server.A_PLAY_STATE:
+                    return ([1], "y")
+                if act == server.A_PLAY_MODE:
+                    return ([1], "y")
+                if act == server.A_PROGRESS:
+                    return ([1234], "u")
+                if act == server.A_VOLUME:
+                    return ([50], "y")
+                if act == server.A_PLAYLIST_NAME:
+                    return (["1#1@[01]"], "s")
+                if act == server.A_PLAY_UUID:
+                    return (["u-new" if self.new else "u-old"], "s")
+                if act == server.A_META_INFO:
+                    return ([row_new if self.new else row_old], "a")
+                if act == server.A_COVER:
+                    self.cover_calls += 1
+                    if not self.new:
+                        # Пока читали обложку старого трека, трек сменился.
+                        self.new = True
+                        return ([old_cover], "ay")
+                    return ([new_cover], "ay")
+                raise AssertionError("неожиданный запрос %r" % act)
+
+        player = server.Player(server.Hub())
+        changes = player._read_status(RaceLink(), cover=True)
+
+        self.assertEqual(changes["uuid"], "u-new")
+        self.assertEqual(changes["meta"]["album"], "New Album")
+        self.assertEqual(changes["_cover"], new_cover)
+
+    def test_read_status_drops_cover_if_track_keeps_changing(self):
+        old_cover = b"\xff\xd8\xff" + b"O" * 9000
+
+        class FlippingLink:
+            def __init__(self):
+                self.version = 0
+
+            def call(self, act, args=None, wait=3.0, with_sig=False):
+                if not with_sig:
+                    return [1]
+                if act == server.A_PLAY_STATE:
+                    return ([1], "y")
+                if act == server.A_PLAY_MODE:
+                    return ([1], "y")
+                if act == server.A_PROGRESS:
+                    return ([0], "u")
+                if act == server.A_VOLUME:
+                    return ([50], "y")
+                if act == server.A_PLAYLIST_NAME:
+                    return (["1#1@[01]"], "s")
+                if act == server.A_PLAY_UUID:
+                    return (["u%d" % self.version], "s")
+                if act == server.A_META_INFO:
+                    row = ["T%d" % self.version, "A", "Alb", "2020", "Rock",
+                           "/p", "", 1000, "", "", "", "", "", "", ""]
+                    return ([row], "a")
+                if act == server.A_COVER:
+                    self.version += 1       # после обложки трек уже другой
+                    return ([old_cover], "ay")
+                raise AssertionError("неожиданный запрос %r" % act)
+
+        player = server.Player(server.Hub())
+        changes = player._read_status(FlippingLink(), cover=True)
+
+        self.assertNotIn("_cover", changes)
+        self.assertEqual(changes["uuid"], "u2")
+
+    def test_refresh_command_fetches_and_saves_cover(self):
+        player = server.Player(server.Hub())
+        link = object()
+        player.link = link
+        meta = {"title": "Song", "artist": "Artist", "album": "Album"}
+        player.state.update(uuid="u1", meta=meta, play_state=1, play_mode=1)
+        player.meta_uuid = "u1"
+        fresh = b"\xff\xd8\xff" + b"R" * 9000
+        with mock.patch.object(player, "_read_status",
+                               return_value={"uuid": "u1", "meta": meta,
+                                             "_cover": fresh}) as read, \
+                mock.patch.object(server, "COVERSTORE") as store, \
+                mock.patch.object(server, "QUEUE",
+                                  mock.Mock(awaiting_confirm=False,
+                                            snapshot=lambda: {})):
+            try:
+                result = player.control("refresh")
+            finally:
+                player.link = None
+
+        read.assert_called_once_with(link, True)
+        self.assertEqual(result, {"ok": True, "updated": True,
+                                  "cover_version": 1})
+        self.assertEqual(player.cover, fresh)
+        self.assertEqual(player.cover_uuid, "u1")
+        store.save_player_cover.assert_called_once_with(fresh, meta,
+                                                        uuid="u1")
+
+    def test_refresh_command_reports_when_player_sent_no_cover(self):
+        player = server.Player(server.Hub())
+        link = object()
+        player.link = link
+        meta = {"title": "Song", "artist": "Artist", "album": "Album"}
+        player.state.update(uuid="u1", meta=meta, cover_version=4)
+        player.meta_uuid = "u1"
+        with mock.patch.object(player, "_read_status",
+                               return_value={"uuid": "u1", "meta": meta}), \
+                mock.patch.object(server, "COVERSTORE") as store, \
+                mock.patch.object(server, "QUEUE",
+                                  mock.Mock(awaiting_confirm=False,
+                                            snapshot=lambda: {})):
+            try:
+                result = player.control("refresh")
+            finally:
+                player.link = None
+
+        self.assertEqual(result, {"ok": True, "updated": False,
+                                  "cover_version": 4})
+        self.assertIsNone(player.cover)
+        store.save_player_cover.assert_not_called()
+
+
+class QueueDeviceModeTests(unittest.TestCase):
+    class FakeLink:
+        def __init__(self):
+            self.sock = FakeSock()
+            self.on_close = object()
+            self.calls = []
+            self.modes = []
+            self.played = []
+
+        def call(self, act, args=None, wait=3.0, with_sig=False):
+            self.calls.append(act)
+            if with_sig:
+                return ([], "i")
+            if act == server.A_SET_PLAY_MODE:
+                self.modes.append(args[0][1] if args else None)
+                return [1]
+            return [1]
+
+        def play_uuid(self, uri, uuid):
+            self.played.append((uri, uuid))
+            return [1]
+
+    def make(self, device_mode=1):
+        link = self.FakeLink()
+        player = server.Player(server.Hub())
+        player.auto_reconnect = False
+        player.host = "test"
+        player.link = link
+        player.state["play_mode"] = device_mode
+        player.state["connected"] = True
+        queue = server.Queue(lead_ms=300)
+        patcher = mock.patch.object(server, "QUEUE", queue)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return player, link, queue
+
+    def test_queue_forces_order_and_restores_device_mode(self):
+        player, link, queue = self.make(device_mode=3)
+        queue.add([{"uuid": "u1", "name": "One"},
+                   {"uuid": "u2", "name": "Two"}], "end")
+        item = queue.play_index(0)
+        self.assertTrue(player.play_item(item))
+
+        self.assertTrue(queue.full()["owner"])
+        self.assertTrue(queue.device_locked)
+        self.assertEqual(queue.device_mode, 3)
+        self.assertEqual(link.modes, [1])
+        self.assertEqual(player.state["play_mode"], 1)
+
+        # Пока очередь активна, кнопка режима меняет только режим очереди.
+        for value in (4, 2, 3):
+            r = player.control("mode", value)
+            self.assertTrue(r["ok"])
+            self.assertTrue(r["queue"])
+            self.assertEqual(queue.full()["mode"], value)
+        self.assertEqual(link.modes, [1])      # R1 не получил 2/3/4
+
+        # Запуск другого трека выключает очередь и возвращает режим R1.
+        r = player.play({"uri": "other", "uuid": "foreign"})
+        self.assertTrue(r["ok"])
+        self.assertFalse(queue.full()["owner"])
+        self.assertFalse(queue.device_locked)
+        self.assertEqual(link.modes, [1, 3])
+        self.assertEqual(player.state["play_mode"], 3)
+        self.assertEqual(link.played[-1], ("other", "foreign"))
+
+    def test_clear_restores_device_mode(self):
+        player, link, queue = self.make(device_mode=2)
+        queue.add([{"uuid": "u1", "name": "One"}], "end")
+        player.play_item(queue.play_index(0))
+        self.assertEqual(link.modes, [1])
+
+        queue.clear()
+        player.sync_queue_device()
+
+        self.assertEqual(link.modes, [1, 2])
+        self.assertFalse(queue.device_locked)
+        self.assertEqual(player.state["play_mode"], 2)
+
+    def test_device_shuffle_before_queue_does_not_shuffle_queue(self):
+        player, link, queue = self.make(device_mode=4)
+        queue.add([{"uuid": "u1", "name": "One"},
+                   {"uuid": "u2", "name": "Two"}], "end")
+        player.play_item(queue.play_index(0))
+
+        self.assertEqual(queue.full()["mode"], 1)
+        self.assertIsNone(queue.saved_order)
+        self.assertEqual(link.modes, [1])
+        self.assertEqual(queue.device_mode, 4)
+
+    def test_inactive_mode_controls_device_only(self):
+        player, link, queue = self.make(device_mode=2)
+        queue.add([{"uuid": "u1", "name": "One"}], "end")
+
+        r = player.control("mode", 4)
+
+        self.assertTrue(r["ok"])
+        self.assertNotIn("queue", r)
+        self.assertEqual(link.modes, [4])
+        self.assertEqual(player.state["play_mode"], 4)
+        self.assertEqual(queue.full()["mode"], 1)
+        self.assertFalse(queue.full()["owner"])
+
+    def test_play_with_requested_mode_applies_it_after_deactivation(self):
+        player, link, queue = self.make(device_mode=2)
+        queue.add([{"uuid": "u1", "name": "One"}], "end")
+        player.play_item(queue.play_index(0))
+        self.assertEqual(link.modes, [1])
+
+        r = player.play({"uri": "list", "uuid": "x", "mode": 4})
+
+        self.assertTrue(r["ok"])
+        self.assertFalse(queue.full()["owner"])
+        self.assertEqual(link.modes, [1, 2, 4])
+        self.assertEqual(player.state["play_mode"], 4)
+
 
 class RandomQueueTests(unittest.TestCase):
     def test_random_items_shuffle_the_whole_list(self):
@@ -701,6 +1731,65 @@ class RandomQueueTests(unittest.TestCase):
             items = server.random_queue_items()
         self.assertEqual([item["uuid"] for item in items],
                          ["u4", "u3", "u2", "u1", "u0"])
+
+    def test_add_random_preserves_canonical_order_for_mode_one(self):
+        library = [{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(5)]
+        queue = server.Queue(lead_ms=300)
+        sent = {}
+
+        class Dummy:
+            def _json_body(self):
+                return {"action": "add_random"}
+
+            def _send(self, code, payload):
+                sent["code"], sent["payload"] = code, payload
+
+        fake_player = mock.Mock()
+        with mock.patch.object(server, "queue_items_from_uri",
+                               lambda uri: [dict(x) for x in library]), \
+                mock.patch.object(server.random, "shuffle",
+                                  lambda items: items.reverse()), \
+                mock.patch.object(server, "QUEUE", queue), \
+                mock.patch.object(server, "PLAYER", fake_player):
+            server.Handler._queue(Dummy(), None)
+
+        self.assertEqual(sent["code"], 200)
+        self.assertTrue(sent["payload"]["ok"])
+        self.assertEqual(sent["payload"]["added"], 5)
+        self.assertEqual(queue.full()["mode"], 4)
+        self.assertTrue(queue.full()["shuffle"])
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u4", "u3", "u2", "u1", "u0"])
+        self.assertIsNotNone(queue.saved_order)
+        fake_player.sync_queue_device.assert_called_once()
+        fake_player.publish.assert_called_once()
+
+        # Переключение на «Подряд» возвращает порядок исходной медиатеки.
+        self.assertTrue(queue.set_mode(1))
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u0", "u1", "u2", "u3", "u4"])
+        self.assertIsNone(queue.saved_order)
+
+    def test_album_list_items_carry_album_name(self):
+        class Link:
+            def list_size(self, uri):
+                return 2
+
+            def list_page(self, uri, start, end):
+                rows = [{"uuid": "u1", "name": "One", "artist": "Artist"},
+                        {"uuid": "u2", "name": "Two", "artist": "Artist"}]
+                return rows[start:end + 1]
+
+        fake = mock.Mock()
+        fake.require.return_value = Link()
+        with mock.patch.object(server, "PLAYER", fake):
+            album_items = server.queue_items_from_uri("2#1@[05]Kind of Blue")
+            other_items = server.queue_items_from_uri("1#1@[01]")
+
+        self.assertEqual([item["album"] for item in album_items],
+                         ["Kind of Blue", "Kind of Blue"])
+        self.assertEqual([item["album"] for item in other_items], ["", ""])
 
 
 class CoverStoreTests(unittest.TestCase):
@@ -748,6 +1837,243 @@ class CoverStoreTests(unittest.TestCase):
             self.assertIsNone(server.CoverStore._read(path))
             self.assertTrue(server.is_blank_cover(path.read_bytes()))
             self.assertFalse(server.is_blank_cover(b"\xff\xd8\xff" + b"x" * 9000))
+
+    def test_latest_player_cover_updates_album_and_own_song_only(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            first = b"\xff\xd8\xff" + b"1" * 9000
+            second = b"\xff\xd8\xff" + b"2" * 9000
+            store.save_player_cover(first, {
+                "album": "Shared Album", "artist": "Artist", "title": "First"})
+            store.save_player_cover(second, {
+                "album": "Shared Album", "artist": "Artist", "title": "Second"})
+
+            self.assertEqual(store.get("Shared Album", "Artist"), second)
+            self.assertEqual(store.get_song("First", "Artist"), first)
+            self.assertEqual(store.get_song("Second", "Artist"), second)
+
+    def test_player_cover_propagates_to_folder_album_and_all_tracks(self):
+        def song(path, name):
+            return {"name": name, "artist": "tag artist",
+                    "uuid": "<path>%s<cue_id>-1<name>%s" % (path, name)}
+
+        songs = [
+            song(r"a:\Miles Davis\(2020) - Kind of Blue\01 - So What.flac",
+                 "So What"),
+            song(r"a:\Miles Davis\(2020) - Kind of Blue\02 - Freddie.flac",
+                 "Freddie Freeloader"),
+        ]
+        data = server.build_catalog_index(songs, ["(2020) - Kind of Blue"])
+        fresh = b"\xff\xd8\xff" + b"K" * 9000
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)), \
+                mock.patch.object(server, "CATALOG",
+                                  {"data": data, "host": "h", "at": 1.0}):
+            store = server.CoverStore()
+            # Играет второй трек альбома, а не первый.
+            store.save_player_cover(fresh, {
+                "album": "Kind of Blue", "artist": "Miles Davis",
+                "title": "Freddie Freeloader"}, uuid=songs[1]["uuid"])
+
+            self.assertEqual(store.get("Kind of Blue", "Miles Davis"), fresh)
+            self.assertEqual(store.get("(2020) - Kind of Blue", "Miles Davis"),
+                             fresh)
+            self.assertEqual(store.get_song("Freddie Freeloader",
+                                            "Miles Davis"), fresh)
+            # Строка/карточка другого трека того же альбома тоже обновилась.
+            self.assertEqual(store.get_song("So What", "Miles Davis"), fresh)
+
+    def test_player_cover_propagates_to_loose_artist_group(self):
+        songs = [
+            {"name": "So What", "artist": "Miles Davis", "uuid": "u1"},
+            {"name": "Freddie Freeloader", "artist": "Miles Davis",
+             "uuid": "u2"},
+        ]
+        data = server.build_catalog_index(songs)
+        loose = next(a for a in data["albums"]
+                     if a["folder"] == "" and a["artist"] == "Miles Davis")
+        self.assertEqual(loose["cover_song"], "So What")
+        fresh = b"\xff\xd8\xff" + b"L" * 9000
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)), \
+                mock.patch.object(server, "CATALOG",
+                                  {"data": data, "host": "h", "at": 1.0}):
+            store = server.CoverStore()
+            # Играет не первый трек loose-группы: карточка группы (cover_song
+            # = «So What») и остальные её треки должны получить ту же обложку.
+            store.save_player_cover(fresh, {
+                "album": "", "artist": "Miles Davis",
+                "title": "Freddie Freeloader"}, uuid="u2")
+
+            self.assertEqual(store.get_song("So What", "Miles Davis"), fresh)
+            self.assertEqual(store.get_song("Freddie Freeloader",
+                                            "Miles Davis"), fresh)
+            self.assertEqual(store.get(server.LOOSE_ALBUM, "Miles Davis"),
+                             fresh)
+
+    def test_player_cover_uses_album_from_path_without_catalog(self):
+        fresh = b"\xff\xd8\xff" + b"P" * 9000
+        uuid = "<path>a:\\Folder Artist\\(2021) - Path Album\\01.flac<cue_id>-1"
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)), \
+                mock.patch.object(server, "CATALOG",
+                                  {"data": None, "host": None, "at": 0.0}):
+            store = server.CoverStore()
+            store.save_player_cover(fresh, {
+                "album": "Tag Album", "artist": "Tag Artist",
+                "title": "Track"}, uuid=uuid)
+
+            self.assertEqual(store.get("Tag Album", "Tag Artist"), fresh)
+            self.assertEqual(store.get("Path Album", "Folder Artist"), fresh)
+            self.assertEqual(store.get("(2021) - Path Album",
+                                       "Folder Artist"), fresh)
+            self.assertEqual(store.get_song("Track", "Tag Artist"), fresh)
+
+    def test_hints_and_artist_variants_find_player_cover(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            fresh = b"\xff\xd8\xff" + b"h" * 9000
+            store.save_player_cover(fresh, {
+                "album": "(2020) - Collab Album",
+                "artist": "Main Artist feat. Guest",
+                "title": "Joint Song"})
+
+            self.assertEqual(store.get("Collab Album", "Main Artist"), fresh)
+            self.assertEqual(store.get("(2020) - Collab Album", "Main Artist"),
+                             fresh)
+            # Подсказка от тегов играющего трека важнее артиста из папки.
+            self.assertEqual(store.get("Collab Album", "Folder Artist"), fresh)
+            self.assertEqual(store.get_song("Joint Song", "Folder Artist"),
+                             fresh)
+            store.learn("Collab Album", "Fresh Hint")
+            self.assertEqual(store._hint("Collab Album"), "Fresh Hint")
+
+    def test_explicit_unknown_artist_does_not_take_empty_alias(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            fresh = b"\xff\xd8\xff" + b"e" * 9000
+            store.save_player_cover(fresh, {
+                "album": "Shared Album", "artist": "Artist A", "title": "Song"})
+            store.hints.clear()
+            store.song_hints.clear()
+
+            with mock.patch.object(store, "_resolve_album",
+                                   return_value=None):
+                self.assertIsNone(store.get("Shared Album", "Artist B"))
+            with mock.patch.object(store, "_player_artist",
+                                   return_value=None):
+                self.assertEqual(store.get("Shared Album"), fresh)
+
+    def test_external_result_cannot_overwrite_honest_cover(self):
+        external = b"\xff\xd8\xff" + b"E" * 9000
+        for result in (None, external):
+            with self.subTest(result=bool(result)), \
+                    tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+                store = server.CoverStore()
+                covers = Path(tmp)
+                meta = {"album": "Race Album", "artist": "Race Artist",
+                        "title": "Track"}
+                key = store.key_of("Race Album", "Race Artist")
+                fresh = b"\xff\xd8\xff" + b"F" * 9000
+                started, release = threading.Event(), threading.Event()
+                out = {}
+
+                def resolve():
+                    started.set()
+                    self.assertTrue(release.wait(5))
+                    return result
+
+                def worker():
+                    out["data"] = store._through([key], resolve)
+
+                thread = threading.Thread(target=worker)
+                thread.start()
+                self.assertTrue(started.wait(5))
+                store.save_player_cover(fresh, meta)   # честная пришла во время поиска
+                release.set()
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(out.get("data"), fresh)
+                self.assertEqual(store.get("Race Album", "Race Artist"), fresh)
+                files = list(covers.glob(key + ".*"))
+                self.assertEqual(len(files), 1)
+                self.assertEqual(files[0].read_bytes(), fresh)
+                self.assertFalse((covers / (key + ".miss")).exists())
+                self.assertEqual(store.mem.get(key), fresh)
+
+    def test_resolver_exception_does_not_cache_miss_or_drop_honest(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            covers = Path(tmp)
+            store = server.CoverStore()
+            key = store.key_of("Album", "Artist")
+
+            def broken():
+                raise RuntimeError("network down")
+
+            with mock.patch.object(server, "log"):
+                self.assertIsNone(store._through([key], broken))
+            self.assertNotIn(key, store.mem)
+            self.assertFalse(list(covers.glob(key + ".*")))
+
+            fresh = b"\xff\xd8\xff" + b"S" * 9000
+            meta = {"album": "Album", "artist": "Artist", "title": "Song"}
+            started, release = threading.Event(), threading.Event()
+            out = {}
+
+            def resolve_then_fail():
+                started.set()
+                self.assertTrue(release.wait(5))
+                raise RuntimeError("late failure")
+
+            def worker():
+                with mock.patch.object(server, "log"):
+                    out["data"] = store._through([key], resolve_then_fail)
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            self.assertTrue(started.wait(5))
+            store.save_player_cover(fresh, meta)
+            release.set()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(store.get("Album", "Artist"), fresh)
+            self.assertEqual(store.mem.get(key), fresh)
+            self.assertEqual((covers / (key + ".jpg")).read_bytes(), fresh)
+            self.assertFalse((covers / (key + ".miss")).exists())
+
+    def test_miss_on_one_alias_does_not_block_resolving_other(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            first = store.key_of("Album", "Artist A")
+            second = store.key_of("Album", "Artist B")
+            store.mem[first] = None
+            fresh = b"\xff\xd8\xff" + b"M" * 9000
+            calls = []
+
+            def resolve():
+                calls.append(1)
+                return fresh
+
+            self.assertEqual(store._through([first, second], resolve), fresh)
+            self.assertEqual(calls, [1])
+            self.assertEqual(store.mem.get(second), fresh)
+
+    def test_pick_does_not_accept_title_only_from_other_artist(self):
+        wrong = [("Other Artist", "Song", "http://wrong")]
+        self.assertIsNone(server.CoverStore._pick(
+            wrong, "Right Artist", "Song"))
+        self.assertEqual(server.CoverStore._pick(wrong, "", "Song"),
+                         "http://wrong")
+        both = [("Right Artist", "Other", "http://other"),
+                ("Right Artist", "Song", "http://right")]
+        self.assertEqual(server.CoverStore._pick(
+            both, "Right Artist", "Song"), "http://right")
 
 
 class CatalogTests(unittest.TestCase):
