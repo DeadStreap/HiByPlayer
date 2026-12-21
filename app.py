@@ -47,18 +47,100 @@ def write_bridge_info(port):
 
 
 def clear_bridge_info(port=None):
-    """Убрать файл, если он указывает на этот порт."""
+    """Убрать файл, если он указывает на этот процесс и порт."""
     path = bridge_info_path()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
+    if not isinstance(data, dict):
+        return
     if port is not None and data.get("port") != port:
+        return
+    pid = data.get("pid")
+    if pid is not None and pid != os.getpid():
         return
     try:
         path.unlink()
     except OSError:
         pass
+
+
+def read_bridge_info():
+    """Содержимое bridge.json или None, если файла нет/он испорчен."""
+    try:
+        data = json.loads(bridge_info_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def running_bridge_url():
+    """URL работающего моста по bridge.json (для второго экземпляра)."""
+    info = read_bridge_info()
+    port = info.get("port") if info else None
+    if (isinstance(port, int) and not isinstance(port, bool)
+            and 0 < port < 65536 and bridge_alive(port)):
+        return "http://127.0.0.1:%d/" % port
+    return None
+
+
+def instance_lock_path():
+    return data_dir() / "instance.lock"
+
+
+def acquire_instance_lock():
+    """Неблокирующе занять instance.lock; вернуть дескриптор или None."""
+    try:
+        fh = open(instance_lock_path(), "a+b")
+    except OSError:
+        return None
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            fh.close()
+        except OSError:
+            pass
+        return None
+    try:
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(os.getpid()).encode("ascii"))
+        fh.flush()
+    except OSError:
+        pass
+    return fh
+
+
+def release_instance_lock(fh):
+    if fh is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except (OSError, ValueError):
+                pass
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except (OSError, ValueError):
+                pass
+    finally:
+        try:
+            fh.close()
+        except (OSError, ValueError):
+            pass
 
 
 def window_state_path():
@@ -141,11 +223,12 @@ def setup_environment(smoke=False):
 
 def setup_logging():
     """Без консоли (оконный exe) весь вывод server.py уходит в app.log."""
-    path = data_dir() / "app.log"
     try:
+        path = data_dir() / "app.log"
         if path.exists() and path.stat().st_size > 1_000_000:
             path.replace(path.with_name("app.log.1"))
-        stream = open(path, "a", encoding="utf-8", buffering=1)
+        stream = open(path, "a", encoding="utf-8", errors="replace",
+                      buffering=1)
     except OSError:
         return
     sys.stdout = stream
@@ -455,47 +538,107 @@ def open_window(webview, url, debug):
         frameless=True, easy_drag=False, resizable=True,
         background_color=system_background(), js_api=api)
     api._bind(window)
-    if bounds:
-        # Разворачиваем сами после показа: нативная максимизация pywebview,
-        # совмещённая с MaximizedBounds, оставляла окно сдвинутым вправо-вниз.
-        if maximized:
+    state = {"shown": False, "applied": False, "loaded": False}
+
+    def sync_js_maximized():
+        """Сообщить странице состояние окна (кнопка и класс maximized)."""
+        if not state["loaded"]:
+            return
+        script = "setShellMaximized(%s)" % (
+            "true" if api._is_maximized() else "false")
+        try:
+            window.evaluate_js(script)
+        except Exception:
+            pass
+
+    def apply_saved_bounds():
+        if state["applied"]:
+            return
+        state["applied"] = True
+        if maximized and bounds:
+            # Разворачиваем сами после показа: нативная максимизация pywebview,
+            # совмещённая с MaximizedBounds, оставляла окно сдвинутым вправо-вниз.
             api._restore_bounds = bounds_to_rect(bounds)
-        applied = False
-        def apply_saved_bounds():
-            nonlocal applied
-            if applied:
-                return
-            applied = True
-            if maximized:
-                api.toggle_maximize()
-            else:
-                api.apply_bounds(bounds)
-        window.events.shown += apply_saved_bounds
-    window.events.loaded += api._set_maximized_bounds
-    window.events.closing += lambda: save_window_state(api)
+        if maximized:
+            api._set_maximized_bounds()
+            api.toggle_maximize()
+        elif bounds:
+            api.apply_bounds(bounds)
+        sync_js_maximized()
+
+    def on_shown():
+        state["shown"] = True
+        if bounds or maximized:
+            apply_saved_bounds()
+        else:
+            sync_js_maximized()
+
+    def on_loaded():
+        state["loaded"] = True
+        api._set_maximized_bounds()
+        sync_js_maximized()
+
+    def on_closing():
+        # Сохраняем геометрию только у реально показанного окна; возвращаем
+        # None, чтобы не отменять закрытие (False в pywebview его отменяет).
+        if state["shown"]:
+            save_window_state(api)
+        return None
+
+    window.events.shown += on_shown
+    window.events.loaded += on_loaded
+    window.events.closing += on_closing
     webview.start(debug=debug, private_mode=False, storage_path=str(storage))
 
 
 def run(debug=False):
     import webview
 
-    if bridge_alive(DEFAULT_PORT):        # второй запуск: чужой мост не трогаем
+    if bridge_alive(DEFAULT_PORT):        # уже запущенный мост не трогаем
         open_window(webview, "http://127.0.0.1:%d/" % DEFAULT_PORT, debug)
         return 0
 
+    lock = acquire_instance_lock()
+    deadline = time.time() + 10.0
+    while lock is None:
+        # Первый экземпляр мог ещё не поднять мост (или упасть) — ждём его
+        # bridge.json и пробуем перехватить блокировку, если он завершился.
+        url = running_bridge_url()
+        if url:
+            open_window(webview, url, debug)
+            return 0
+        lock = acquire_instance_lock()
+        if lock is not None:
+            break
+        if time.time() >= deadline:
+            raise RuntimeError("HiByPlayer уже запущен, но его мост не отвечает")
+        time.sleep(0.1)
+
     import server
-    srv, port = start_bridge()
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    srv = None
+    port = None
     try:
+        srv, port = start_bridge()
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
         if not wait_ready(port):
             raise RuntimeError("мост не ответил на 127.0.0.1:%d" % port)
         write_bridge_info(port)           # Stream Deck ищет мост по этому файлу
         open_window(webview, "http://127.0.0.1:%d/" % port, debug)
     finally:
-        clear_bridge_info(port)
-        server.QUEUE.flush()              # очередь переживает закрытие окна
-        server.PLAYER.close()             # без A_DISCONNECT: музыка на R1 играет
-        srv.shutdown()
+        try:
+            if port is not None:
+                clear_bridge_info(port)
+            try:
+                server.QUEUE.flush()      # очередь переживает закрытие окна
+            finally:
+                server.PLAYER.close()     # без A_DISCONNECT: музыка на R1 играет
+        finally:
+            try:
+                if srv is not None:
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                release_instance_lock(lock)
     return 0
 
 
@@ -515,6 +658,7 @@ def smoke_test():
     finally:
         server.PLAYER.close()
         srv.shutdown()
+        srv.server_close()
     say("smoke: OK")
     return 0
 

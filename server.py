@@ -9,7 +9,7 @@ HiByLink Web Remote — мост «браузер ⇄ HiBy-плеер».
 
 Запуск:  python server.py            # интерфейс на http://localhost:8080
 Переменные окружения:
-  WEB_PORT=8080  WEB_BIND=0.0.0.0  HIBY_HOST=192.168.x.x[:порт]
+  WEB_PORT=8080  WEB_BIND=127.0.0.1  HIBY_HOST=192.168.x.x[:порт]
   HIBY_AUTO_RECONNECT=1  HIBY_DISCOVERY=1  HIBY_VERBOSE=0
 
 Формат протокола восстановлен сообществом; первоисточник фактов —
@@ -308,7 +308,8 @@ def build_catalog_index(songs, album_names=None):
 
 
 CATALOG_TTL = 300
-CATALOG_LOCK = threading.Lock()
+CATALOG_LOCK = threading.Lock()          # только доступ к CATALOG (без сети)
+CATALOG_BUILD_LOCK = threading.Lock()    # single-flight сборки каталога
 CATALOG = {"host": None, "at": 0.0, "data": None}
 
 
@@ -321,15 +322,30 @@ def _fetch_list(link, uri):
 
 
 def catalog_index(force=False):
-    """Полный список песен, сгруппированный по папкам. Кешируется по хосту."""
+    """Полный список песен, сгруппированный по папкам. Кешируется по хосту.
+
+    Сетевые запросы к плееру идут без CATALOG_LOCK: иначе один медленный
+    список блокировал бы обложки и другие чтения кеша. Параллельные запросы
+    собирают каталог один раз (CATALOG_BUILD_LOCK) и получают общий результат.
+    """
     link = PLAYER.require()
     host = PLAYER.host or ""
-    now = time.time()
+    requested_at = time.time()
     with CATALOG_LOCK:
         cached = CATALOG["data"]
         if (not force and cached is not None and CATALOG["host"] == host
-                and now - CATALOG["at"] < CATALOG_TTL):
+                and requested_at - CATALOG["at"] < CATALOG_TTL):
             return cached
+    with CATALOG_BUILD_LOCK:
+        now = time.time()
+        with CATALOG_LOCK:
+            cached = CATALOG["data"]
+            if cached is not None and CATALOG["host"] == host:
+                fresh = now - CATALOG["at"] < CATALOG_TTL
+                # force=True пересобирает, если только сборка не завершилась
+                # уже после начала этого запроса (single-flight).
+                if (not force and fresh) or (force and CATALOG["at"] >= requested_at):
+                    return cached
         songs = _fetch_list(link, URI_ALL_SONGS)
         try:
             album_names = [it.get("name") or "" for it in
@@ -340,7 +356,8 @@ def catalog_index(force=False):
         data = build_catalog_index(songs, album_names)
         data["host"] = host
         data["built_at"] = int(now)
-        CATALOG.update(host=host, at=now, data=data)
+        with CATALOG_LOCK:
+            CATALOG.update(host=host, at=now, data=data)
         return data
 
 
@@ -567,9 +584,28 @@ def frames_for(msg, stream_seq):
 class FrameReader:
     """Собирает кадры из потока байт обратно в Message (по stream_seq)."""
 
+    MAX_BUF = 1 << 20          # недопустимо длинный «хвост» без кадра
+    MAX_PENDING = 32           # одновременно собираемых сообщений
+    MAX_PARTS = 1024           # кадров в одном сообщении (≈2 МБ)
+    MAX_PENDING_BYTES = 8 << 20
+
     def __init__(self):
         self.buf = bytearray()
         self.pending = {}
+        self._pending_bytes = 0
+
+    def _drop_pending(self, seq):
+        parts = self.pending.pop(seq, None)
+        if parts:
+            self._pending_bytes -= sum(len(p) for p in parts)
+        return parts
+
+    def _pack(self, msgs):
+        """Оставить только последние байты, если буфер разросся без кадров."""
+        if len(self.buf) > self.MAX_BUF:
+            log("! поток кадров: буфер переполнен, сброс")
+            del self.buf[:len(self.buf) - (self.MAX_BUF // 2)]
+        return msgs
 
     def feed(self, data):
         self.buf += data
@@ -579,25 +615,38 @@ class FrameReader:
             i = self.buf.find(magic)
             if i < 0:
                 del self.buf[:-3]
-                return msgs
+                return self._pack(msgs)
             del self.buf[:i]
             if len(self.buf) < FRAME_HDR:
-                return msgs
+                return self._pack(msgs)
             _, crc, ver, flen, _idx, seq, remaining = struct.unpack_from("<IHHIIII", self.buf)
             if ver != FRAME_VERSION or flen < FRAME_HDR or flen > 0x800:
                 del self.buf[:4]          # мусор — ищем магию дальше
                 continue
             if len(self.buf) < flen:
-                return msgs               # кадр пришёл не целиком
+                return self._pack(msgs)   # кадр пришёл не целиком
             frame = bytes(self.buf[:flen])
             del self.buf[:flen]
             if crc16(frame[6:]) != crc:
                 log("! кадр отброшен: CRC не сошёлся")
                 continue
-            parts = self.pending.setdefault(seq, [])
-            parts.append(frame[FRAME_HDR:])
+            chunk = frame[FRAME_HDR:]
+            parts = self.pending.get(seq)
+            if parts is None:
+                while len(self.pending) >= self.MAX_PENDING:
+                    old = next(iter(self.pending))
+                    self._drop_pending(old)
+                    log("! слишком много незавершённых сообщений — старые отброшены")
+                parts = self.pending[seq] = []
+            if (len(parts) >= self.MAX_PARTS
+                    or self._pending_bytes + len(chunk) > self.MAX_PENDING_BYTES):
+                self._drop_pending(seq)
+                log("! сообщение слишком длинное — отброшено")
+                continue
+            parts.append(chunk)
+            self._pending_bytes += len(chunk)
             if flen == remaining:         # последний кадр сообщения
-                self.pending.pop(seq, None)
+                self._drop_pending(seq)
                 try:
                     msgs.append(Message.parse(parts[0], b"".join(parts[1:])))
                 except Exception as e:
@@ -635,7 +684,10 @@ class Link:
             for m in self.reader.feed(data):
                 self._dispatch(m)
         self.closed = True
-        for ev, _slot in list(self.pending.values()):
+        with self.lock:
+            pending = list(self.pending.values())
+            self.pending.clear()
+        for ev, _slot in pending:
             ev.set()
         if self.on_close:
             self.on_close()
@@ -652,15 +704,28 @@ class Link:
             action = args[0]
             self.on_signal(action, args[1:])
 
+    def _next_msg_id_locked(self):
+        """Свободный id вызова; после 0xFFFF не переиспользует занятые."""
+        for _ in range(0xFFFF - 11 + 1):
+            mid = self.msg_id
+            self.msg_id = mid + 1 if mid < 0xFFFF else 11
+            if mid not in self.pending:
+                return mid
+        raise RuntimeError("слишком много ожидающих вызовов")
+
     def call(self, action_id, args=(), wait=3.0, with_sig=False):
         """Вызвать действие. with_sig=True → (значения, сигнатура ответа)."""
         sig, body = encode_args([("u", action_id)] + list(args))
         with self.lock:
-            mid, seq = self.msg_id, self.stream_seq
-            self.msg_id = mid + 1 if mid < 0xFFFF else 11
+            if self.closed:
+                raise ConnectionError("соединение закрыто")
+            mid = self._next_msg_id_locked()
+            seq = self.stream_seq
             self.stream_seq += 1
-            ev, slot = threading.Event(), []
-            self.pending[mid] = (ev, slot)
+            ev = slot = None
+            if wait:
+                ev, slot = threading.Event(), []
+                self.pending[mid] = (ev, slot)
             msg = Message(MSG_CALL, mid, 1, sig, body)
             if self.verbose:
                 log(">>", hex(action_id), mid, sig)
@@ -668,13 +733,17 @@ class Link:
                 for f in frames_for(msg, seq):
                     self.sock.sendall(f)
             except OSError:
-                self.pending.pop(mid, None)
+                if wait:
+                    self.pending.pop(mid, None)
                 raise
         if not wait:
             return None
         if not ev.wait(wait):
-            self.pending.pop(mid, None)
+            with self.lock:
+                self.pending.pop(mid, None)
             raise TimeoutError("плеер не ответил на " + hex(action_id))
+        with self.lock:
+            self.pending.pop(mid, None)
         if not slot:
             raise ConnectionError("соединение закрыто")
         vals, rsig = slot[0]        # [error_code, выходы...]
@@ -748,17 +817,38 @@ class Link:
 # ------------------------------------------------------------- обнаружение
 def parse_beacon(data, src):
     """UDP-маячок плеера: 334-байтный бинарный 'HLBM' или JSON."""
-    if len(data) >= 0x14E and data[:4] == b"HLBM":
-        (crc,) = struct.unpack_from("<H", data, 4)
-        addr = data[14:78].split(b"\0")[0].decode("utf-8", "replace")
-        name = data[78:334].split(b"\0")[0].decode("utf-8", "replace")
-        return {"source": src, "address": addr, "name": name,
-                "crc_ok": crc16(data[6:0x14E]) == crc}
     try:
-        j = json.loads(data.decode("utf-8"))
-        return {"source": src, **j}
+        raw = bytes(data)
+    except (TypeError, ValueError):
+        return {"source": src, "raw_hex": ""}
+    if len(raw) >= 0x14E and raw[:4] == b"HLBM":
+        (crc,) = struct.unpack_from("<H", raw, 4)
+        addr = raw[14:78].split(b"\0")[0].decode("utf-8", "replace")
+        name = raw[78:334].split(b"\0")[0].decode("utf-8", "replace")
+        return {"source": src, "address": addr, "name": name,
+                "crc_ok": crc16(raw[6:0x14E]) == crc}
+    try:
+        j = json.loads(raw.decode("utf-8"))
     except Exception:
-        return {"source": src, "raw_hex": data.hex()}
+        return {"source": src, "raw_hex": raw.hex()}
+    if not isinstance(j, dict):
+        return {"source": src, "raw_hex": raw.hex()}
+    info = dict(j)
+    info["source"] = src          # адрес отправителя клиент подменить не может
+    for key in ("name", "deviceName"):
+        if key in info and not isinstance(info[key], str):
+            info[key] = ""
+    return info
+
+
+def _beacon_name(info, fallback):
+    for key in ("name", "deviceName"):
+        value = info.get(key)
+        if isinstance(value, str):
+            value = clean_text(value)
+            if value:
+                return value
+    return fallback
 
 
 class Discovery:
@@ -793,27 +883,41 @@ class Discovery:
         try:
             s = self._open_socket(kind)
         except OSError as e:
-            self.errors.append("%s: %s" % (kind, e))
+            with self.lock:
+                self.errors.append("%s: %s" % (kind, e))
             log("обнаружение", kind, "недоступно:", e)
             return
-        while True:
+        try:
+            while True:
+                try:
+                    data, (ip, _p) = s.recvfrom(2048)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                info = parse_beacon(data, ip)
+                name = _beacon_name(info, ip)
+                with self.lock:
+                    self.devices[ip] = {"host": ip, "name": name,
+                                        "seen": time.time()}
+        finally:
             try:
-                data, (ip, _p) = s.recvfrom(2048)
-            except socket.timeout:
-                continue
+                s.close()
             except OSError:
-                return
-            info = parse_beacon(data, ip)
-            name = info.get("name") or info.get("deviceName") or ip
-            with self.lock:
-                self.devices[ip] = {"host": ip, "name": name, "seen": time.time()}
+                pass
+
+    def errors_snapshot(self):
+        with self.lock:
+            return list(self.errors)
 
     def list(self):
         now = time.time()
         with self.lock:
             for k in [k for k, d in self.devices.items() if now - d["seen"] > self.TTL]:
                 del self.devices[k]
-            return sorted(self.devices.values(), key=lambda d: d["name"])
+            devices = list(self.devices.values())
+        return sorted(devices,
+                      key=lambda d: str(d.get("name") or d.get("host") or ""))
 
 
 # ------------------------------------------------------------- обложки альбомов
@@ -856,15 +960,19 @@ class CoverStore:
 
     TIMEOUT = 6
     NICE_GAP = 0.15                       # пауза между запросами к внешним API
+    DIR_INDEX_TTL = 60                    # как часто перечитывать локальные папки
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()      # только память (mem/honest/hints/inflight)
+        self.io_lock = threading.RLock()  # запись на диск: без self.lock и по порядку
         self.mem = {}                     # key → bytes | None (включая промахи)
         self.inflight = {}                # key → Event (дедупликация параллельных)
         self.hints = {}                   # альбом → артист (из метаданных играющих)
         self.song_hints = {}              # трек → артист (из метаданных играющих)
         self.honest = set()               # ключи, для которых уже пришла обложка с плеера
         self.dir_index = None             # ленивый индекс HIBY_LOCAL_MUSIC_DIR
+        self.dir_index_at = 0.0
+        self._dir_lock = threading.Lock()
         self.gap_lock = threading.Lock()
         self._last_http = 0.0
 
@@ -1143,15 +1251,18 @@ class CoverStore:
             self.learn(album, artist)      # заодно уточняем поиск по альбому
         if title and artist:
             self.learn_song(title, artist)
-        with self.lock:
-            if all(key in self.honest and self.mem.get(key) == data
-                   for key in keys):
-                return                    # эта обложка уже в кеше
+        # Диск пишем под io_lock (порядок записей), но не под self.lock:
+        # чтение из памяти не должно ждать файловых операций.
+        with self.io_lock:
+            with self.lock:
+                if all(key in self.honest and self.mem.get(key) == data
+                       for key in keys):
+                    return                # эта обложка уже в кеше
+                for key in keys:
+                    self.honest.add(key)
+                    self.mem[key] = data
             for key in keys:
-                self.honest.add(key)
-                self.mem[key] = data
-                # Под тем же lock: честное не перезапишут. force=True нужен,
-                # чтобы обновить уже помеченную honest-обложку новой с плеера.
+                # force=True: честная обложка с плеера обновляет и прежнюю honest.
                 self._write(key, data, force=True)
 
     # --- ключи и кеш
@@ -1161,6 +1272,16 @@ class CoverStore:
         r = " ".join(sorted(_norm_tokens(artist)))
         return hashlib.sha1((r + "\x1f" + a).encode("utf-8")).hexdigest()
 
+    def _mem_hit_locked(self, keys):
+        """Готовая обложка из памяти: честная с плеера важнее внешней."""
+        for key in keys:
+            if key in self.honest and self.mem.get(key):
+                return self.mem[key]
+        for key in keys:
+            if self.mem.get(key):
+                return self.mem[key]
+        return None
+
     def _through(self, keys, resolve_fn):
         if isinstance(keys, str):
             keys = [keys]
@@ -1168,30 +1289,45 @@ class CoverStore:
         if not keys:
             return None
         with self.lock:
-            for key in keys:              # обложка с плеера главнее всего
-                if key in self.honest and self.mem.get(key):
-                    return self.mem[key]
-            for key in keys:              # уже готовая обложка важнее промаха
-                if self.mem.get(key):
-                    return self.mem[key]
-            known_miss = set()
-            for key in keys:
-                if key in self.mem and self.mem[key] is None:
-                    known_miss.add(key)
-                    continue
-                disk = self._disk(key)
-                if disk == "miss":
-                    self.mem[key] = None
-                    known_miss.add(key)
-                    continue
-                if disk:
-                    data = self._read(disk)
-                    if data:
-                        self.mem[key] = data
-                        return data
-                    # пустой/чёрный файл — ищем заново и перезапишем настоящей
+            hit = self._mem_hit_locked(keys)
+            if hit:
+                return hit
+            known_miss = {k for k in keys
+                          if k in self.mem and self.mem[k] is None}
             if len(known_miss) == len(keys):
                 return None               # все алиасы уже проверяли безрезультатно
+        # Диск проверяем без self.lock: файловые операции медленные.
+        for key in keys:
+            if key in known_miss:
+                continue
+            disk = self._disk(key)
+            if disk == "miss":
+                with self.lock:
+                    if key not in self.mem:
+                        self.mem[key] = None
+                known_miss.add(key)
+                continue
+            if not disk:
+                continue
+            data = self._read(disk)
+            if not data:
+                # пустой/чёрный файл — ищем заново и перезапишем настоящей
+                continue
+            with self.lock:
+                hit = self._mem_hit_locked(keys)
+                if hit:
+                    return hit
+                if not self.mem.get(key):
+                    self.mem[key] = data
+                return data
+        with self.lock:
+            hit = self._mem_hit_locked(keys)
+            if hit:
+                return hit
+            known_miss = {k for k in keys
+                          if k in self.mem and self.mem[k] is None}
+            if len(known_miss) == len(keys):
+                return None
             primary = next((k for k in keys if k not in known_miss), keys[0])
             ev = self.inflight.get(primary)
             owner = ev is None
@@ -1200,45 +1336,41 @@ class CoverStore:
         if not owner:
             ev.wait(20)                   # наш запрос уже выполняется — ждём
             with self.lock:
-                for key in keys:
-                    if key in self.honest and self.mem.get(key):
-                        return self.mem[key]
-                for key in keys:
-                    if key in self.mem:
-                        return self.mem[key]
-                return None
+                return self._mem_hit_locked(keys)
         try:
-            data = resolve_fn() or None
-        except Exception as e:
-            # сетевой сбой: промах НЕ кешируем, следующий запрос повторит попытку
-            log("обложка не найдена:", e)
+            try:
+                data = resolve_fn() or None
+            except Exception as e:
+                # сетевой сбой: промах НЕ кешируем, следующий запрос повторит попытку
+                log("обложка не найдена:", e)
+                return None
+            with self.io_lock:
+                with self.lock:
+                    # Пока искали, с плеера могла прийти честная обложка: она
+                    # главнее внешнего результата, в том числе промаха.
+                    honest = next((self.mem[key] for key in keys
+                                   if key in self.honest and self.mem.get(key)),
+                                  None)
+                    if honest:
+                        return honest
+                    writes = []
+                    for key in keys:
+                        if key in self.honest:
+                            continue
+                        if self.mem.get(key):
+                            continue      # параллельно уже нашли готовую обложку
+                        # None → .miss: каталог не нашёл альбом/трек
+                        self.mem[key] = data
+                        writes.append(key)
+                    result = next((self.mem[key] for key in keys
+                                   if self.mem.get(key)), data)
+                for key in writes:
+                    self._write(key, data)
+                return result
+        finally:
             with self.lock:
                 self.inflight.pop(primary, None)
             ev.set()
-            return None
-        with self.lock:
-            try:
-                # Пока искали, с плеера могла прийти честная обложка: она
-                # главнее внешнего результата, в том числе промаха.
-                honest = next((self.mem[key] for key in keys
-                               if key in self.honest and self.mem.get(key)), None)
-                if honest:
-                    return honest
-                for key in keys:
-                    if key in self.honest:
-                        continue
-                    if self.mem.get(key):
-                        continue          # параллельно уже нашли готовую обложку
-                    # None → .miss: каталог не нашёл альбом
-                    self.mem[key] = data
-                    self._write(key, data)
-                for key in keys:
-                    if self.mem.get(key):
-                        return self.mem[key]
-                return data
-            finally:
-                self.inflight.pop(primary, None)
-                ev.set()
 
     @staticmethod
     def _disk(key):
@@ -1261,25 +1393,36 @@ class CoverStore:
             return None
 
     def _write(self, key, data, force=False):
-        if not force and key in self.honest and self.mem.get(key) != data:
-            return                        # честную обложку внешний не трогает
-        try:
-            COVERS_DIR.mkdir(parents=True, exist_ok=True)
-            if data:
-                ext = (".png" if data[:4] == b"\x89PNG"
-                       else ".webp" if data[:4] == b"RIFF" else ".jpg")
-                tmp = COVERS_DIR / (key + ".part")
-                tmp.write_bytes(data)
-                tmp.replace(COVERS_DIR / (key + ext))
-                for other in (".jpg", ".png", ".webp", ".miss"):
-                    if other != ext:  # старый формат/промах больше не актуален
-                        (COVERS_DIR / (key + other)).unlink(missing_ok=True)
-            else:
-                for ext in (".jpg", ".png", ".webp"):
-                    (COVERS_DIR / (key + ext)).unlink(missing_ok=True)
-                (COVERS_DIR / (key + ".miss")).touch()
-        except OSError as e:
-            log("кеш обложек не записан:", e)
+        with self.io_lock:
+            if not force:
+                with self.lock:
+                    if key in self.honest and self.mem.get(key) != data:
+                        return                # честную обложку внешний не трогает
+            tmp = None
+            try:
+                COVERS_DIR.mkdir(parents=True, exist_ok=True)
+                if data:
+                    ext = (".png" if data[:4] == b"\x89PNG"
+                           else ".webp" if data[:4] == b"RIFF" else ".jpg")
+                    tmp = COVERS_DIR / (key + ".%s.part" % os.urandom(6).hex())
+                    tmp.write_bytes(data)
+                    tmp.replace(COVERS_DIR / (key + ext))
+                    tmp = None
+                    for other in (".jpg", ".png", ".webp", ".miss"):
+                        if other != ext:  # старый формат/промах больше не актуален
+                            (COVERS_DIR / (key + other)).unlink(missing_ok=True)
+                else:
+                    for ext in (".jpg", ".png", ".webp"):
+                        (COVERS_DIR / (key + ext)).unlink(missing_ok=True)
+                    (COVERS_DIR / (key + ".miss")).touch()
+            except OSError as e:
+                log("кеш обложек не записан:", e)
+            finally:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     # --- источники
     def _resolve_album(self, album, artist):
@@ -1331,18 +1474,22 @@ class CoverStore:
         допустимо лишь когда исполнитель неизвестен (пустой want_artist).
         """
         want_a, want_t = _norm_tokens(want_artist), _norm_tokens(want_title)
+        want_ts = " ".join(sorted(want_t))
         both = title_only = None
         for a, t, url in cands:
             if not url:
                 continue
-            low_t = (t or "").lower()
             cand_a = _norm_tokens(a)
+            cand_t = _norm_tokens(t)
             # Артист совпадает, если наборы слов совпадают или один входит в
             # другой («A feat. B» ↔ «A»). Общего слова «artist» мало.
             ok_a = bool(want_a and cand_a
                         and (want_a <= cand_a or cand_a <= want_a))
-            ok_t = bool(want_t and (want_t & _norm_tokens(t)
-                                    or " ".join(want_t) in low_t))
+            cand_ts = " ".join(sorted(cand_t))
+            ok_t = bool(want_t and cand_t and (
+                want_t <= cand_t or cand_t <= want_t
+                or (want_ts and want_ts in cand_ts)
+                or (cand_ts and cand_ts in want_ts)))
             if ok_a and ok_t:
                 both = both or url
             elif ok_t and not want_a:
@@ -1379,8 +1526,10 @@ class CoverStore:
         return " ".join(sorted(_norm_tokens(name)))
 
     def _local_index(self):
-        with self.lock:
-            if self.dir_index is not None:
+        now = time.time()
+        with self._dir_lock:              # не держим self.lock во время os.walk
+            if (self.dir_index is not None
+                    and now - self.dir_index_at < self.DIR_INDEX_TTL):
                 return self.dir_index
             idx = {}
             if LOCAL_MUSIC_DIR and os.path.isdir(LOCAL_MUSIC_DIR):
@@ -1390,6 +1539,7 @@ class CoverStore:
                         continue
                     idx.setdefault(self._dir_key(os.path.basename(root)), root)
             self.dir_index = idx
+            self.dir_index_at = now
             return idx
 
     def _local_cover(self, album):
@@ -1545,9 +1695,12 @@ class Queue:
 
     MODES = (1, 2, 3, 4)
     PENDING_TIMEOUT = 8.0
+    CONFIRM_TIMEOUT = 12.0       # сколько ждём подтверждения трека после рестарта
+    PROGRESS_MAX_AGE = 3.0       # данные прогресса старше этого — не считаем остаток
 
     def __init__(self, lead_ms=QUEUE_LEAD_MS, path=None):
         self.lock = threading.RLock()
+        self._flush_lock = threading.Lock()
         self.items = []
         self.pos = -1                # индекс текущего трека очереди, -1 — ещё не начинали
         self.owner = False           # очередь управляет переходами
@@ -1562,6 +1715,10 @@ class Queue:
         self.path = Path(path) if path else None
         self.dirty = False           # есть несохранённые изменения (см. flush)
         self.awaiting_confirm = False  # после загрузки ждём подтверждения трека
+        self.awaiting_since = 0.0    # когда начали ждать подтверждения
+        self._last_play_state = None # для отслеживания паузы/возобновления
+        self._resume_at = 0.0        # после паузы ждём прогресс не раньше этого момента
+        self._refresh_at = 0.0       # троттлинг фонового запроса статуса из tick
         self.device_locked = False   # R1 удерживается в режиме «подряд»
         self.device_mode = 1         # режим R1, который нужно вернуть при выходе
         self._legacy_order = False   # старый add_random перемешал список без saved_order
@@ -1574,44 +1731,52 @@ class Queue:
         self.version += 1
         self.dirty = True
         self.awaiting_confirm = False
+        self.awaiting_since = 0.0
+
+    def arm_confirm_timeout(self):
+        """Начать отсчёт подтверждения заново (например, после подключения)."""
+        with self.lock:
+            if self.awaiting_confirm:
+                self.awaiting_since = time.time()
 
     def flush(self):
         """Сохранить очередь, если она менялась. Пишет атомарно, вне lock."""
         if not self.path:
             return False
-        with self.lock:
-            if not self.dirty:
-                self.dirty = False
-                return False
-            data = {
-                "version": 2,
-                "items": [dict(item) for item in self.items],
-                "pos": self.pos,
-                "owner": self.owner,
-                "mode": self.mode,
-                "shuffle": self.mode == 4,
-                "saved_order": list(self.saved_order) if self.saved_order else None,
-                "device_locked": self.device_locked,
-                "device_mode": self.device_mode,
-                "seq": self.seq,
-            }
-            if not self._legacy_order:
-                # Маркер формата порядка: новый add_random сразу сохраняет
-                # исходный порядок, а старую перемешанную медиатеку чиним
-                # один раз после подключения к плееру.
-                data["order_version"] = 2
-            self.dirty = False
-        try:
-            path = self.path
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, path)
-        except OSError as e:
+        with self._flush_lock:
             with self.lock:
-                self.dirty = True
-            log("очередь не сохранена:", e)
-            return False
+                if not self.dirty:
+                    self.dirty = False
+                    return False
+                data = {
+                    "version": 2,
+                    "items": [dict(item) for item in self.items],
+                    "pos": self.pos,
+                    "owner": self.owner,
+                    "mode": self.mode,
+                    "shuffle": self.mode == 4,
+                    "saved_order": list(self.saved_order) if self.saved_order else None,
+                    "device_locked": self.device_locked,
+                    "device_mode": self.device_mode,
+                    "seq": self.seq,
+                }
+                if not self._legacy_order:
+                    # Маркер формата порядка: новый add_random сразу сохраняет
+                    # исходный порядок, а старую перемешанную медиатеку чиним
+                    # один раз после подключения к плееру.
+                    data["order_version"] = 2
+                self.dirty = False
+            try:
+                path = self.path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, path)
+            except OSError as e:
+                with self.lock:
+                    self.dirty = True
+                log("очередь не сохранена:", e)
+                return False
         return True
 
     def load(self):
@@ -1709,10 +1874,13 @@ class Queue:
             self.device_locked = device_locked
             self.device_mode = device_mode
             self._legacy_order = legacy
+            self._last_play_state = None
+            self._resume_at = 0.0
             # owner=true восстановлен авансом: пока плеер не подтвердит свой
             # именно сохранённый трек, очередь не имеет права перескакивать
             # на следующий и не подстраивает курсор под чужой трек.
             self.awaiting_confirm = owner and bool(items)
+            self.awaiting_since = time.time() if self.awaiting_confirm else 0.0
         return bool(items)
 
     def needs_order_repair(self):
@@ -1776,7 +1944,8 @@ class Queue:
         with self.lock:
             return {"pos": self.pos, "owner": self.owner,
                     "count": len(self.items), "version": self.version,
-                    "mode": self.mode, "shuffle": self.mode == 4}
+                    "mode": self.mode, "shuffle": self.mode == 4,
+                    "awaiting_confirm": self.awaiting_confirm}
 
     def full(self):
         """Полное состояние для страницы очереди и ответов /api/queue."""
@@ -1784,7 +1953,8 @@ class Queue:
             return {"items": [dict(item) for item in self.items],
                     "pos": self.pos, "owner": self.owner,
                     "count": len(self.items), "version": self.version,
-                    "mode": self.mode, "shuffle": self.mode == 4}
+                    "mode": self.mode, "shuffle": self.mode == 4,
+                    "awaiting_confirm": self.awaiting_confirm}
 
     def _normalise(self, item):
         if not isinstance(item, dict):
@@ -1863,18 +2033,25 @@ class Queue:
             return old_item["uuid"], old_item["id"]
         return None, None
 
-    def play_index(self, index):
+    def play_index(self, index, from_uuid=None):
         with self.lock:
             if not (0 <= index < len(self.items)):
                 return None
             old_pos = self.pos
             old_item = (self.items[old_pos]
                         if 0 <= old_pos < len(self.items) else None)
-            from_uuid, from_id = self._pending_origin(old_item)
+            from_uuid_cur, from_id = self._pending_origin(old_item)
+            if from_uuid is not None:
+                # Очередь была выключена и не знала, что играет на плеере:
+                # вызывающий передаёт фактический uuid, чтобы запоздавшие
+                # сигналы старого трека не погасили только что запущенную очередь.
+                from_uuid_cur = from_uuid or None
+                from_id = (old_item["id"] if old_item
+                           and old_item["uuid"] == from_uuid_cur else None)
             self.pos = index
             self.owner = True
             item = dict(self.items[index])
-            self._arm_pending(item, from_uuid, from_id)
+            self._arm_pending(item, from_uuid_cur, from_id)
             self._touch()
             return item
 
@@ -2035,6 +2212,9 @@ class Queue:
             self.detached_uuid = None
             self.played_at = 0.0
             self.awaiting_confirm = False
+            self.awaiting_since = 0.0
+            self._last_play_state = None
+            self._resume_at = 0.0
             self._touch()
 
     def deactivate(self):
@@ -2043,6 +2223,7 @@ class Queue:
             if not self.owner:
                 if self.awaiting_confirm:
                     self.awaiting_confirm = False
+                    self.awaiting_since = 0.0
                     self._touch()
                 return False
             self.owner = False
@@ -2050,6 +2231,8 @@ class Queue:
             self.detached_uuid = None
             self.played_at = 0.0
             self.awaiting_confirm = False
+            self.awaiting_since = 0.0
+            self._resume_at = 0.0
             self._touch()
             return True
 
@@ -2219,9 +2402,11 @@ class Queue:
                 return
             if self.awaiting_confirm:
                 self.awaiting_confirm = False
+                self.awaiting_since = 0.0
                 expected = (self.items[self.pos]["uuid"]
                             if 0 <= self.pos < len(self.items) else None)
                 if self.owner and expected == uuid:
+                    self.version += 1
                     return
                 if self.owner:
                     self.owner = False
@@ -2257,6 +2442,21 @@ class Queue:
     def play_item(self, player, item):
         body = {key: item.get(key) for key in
                 ("uri", "uuid", "dir", "file", "track") if item.get(key)}
+        with self.lock:
+            pending = self.pending
+            need_origin = bool(
+                pending and pending.get("uuid") == item.get("uuid")
+                and not pending.get("from"))
+        if need_origin:
+            # Очередь не знала прошлый трек (была выключена) — берём его из
+            # снимка плеера (вне lock очереди), чтобы запоздавший сигнал не
+            # погасил pending.
+            snap = getattr(player, "snapshot", None)
+            current = snap().get("uuid") if callable(snap) else None
+            if current and current != item.get("uuid"):
+                with self.lock:
+                    if self.pending is pending:
+                        pending["from"] = current
         try:
             result = player.play(body, from_queue=True)
         except Exception as e:
@@ -2305,11 +2505,23 @@ class Queue:
             pending = self.pending
             played_at = self.played_at
             awaiting = self.awaiting_confirm
+            awaiting_since = self.awaiting_since
             expected = (self.items[pos]["uuid"]
                         if 0 <= pos < len(self.items) else None)
             detached = self.detached_uuid
         snap = player.snapshot()
         snap_uuid = snap.get("uuid")
+        now = time.time()
+        play_state = snap.get("play_state")
+        with self.lock:
+            prev_state = self._last_play_state
+            self._last_play_state = play_state
+            resumed = play_state == 1 and prev_state in (2, 3)
+            if resumed:
+                self._resume_at = now
+            elif play_state != 1:
+                self._resume_at = 0.0
+            resume_at = self._resume_at if play_state == 1 else 0.0
         if pending:
             if snap_uuid == pending.get("uuid"):
                 with self.lock:
@@ -2317,7 +2529,6 @@ class Queue:
                         self.pending = None
                         self.detached_uuid = None
                 return False
-            now = time.time()
             if snap_uuid == pending.get("from"):
                 if now >= pending.get("until", 0):
                     self._cancel_pending_timeout(pending, snap_uuid)
@@ -2332,11 +2543,27 @@ class Queue:
             return False
         if awaiting and (not expected or snap_uuid != expected):
             # После рестарта очередь ещё не подтвердила свой трек: не
-            # перескакиваем, пока плеер играет что-то другое.
+            # перескакиваем, пока плеер играет что-то другое. Если
+            # подтверждения нет слишком долго (плеер стоит, трек удалён),
+            # отпускаем очередь: UI покажет «Продолжить» вместо вечного
+            # «очередь играет».
+            if not expected or now - awaiting_since > self.CONFIRM_TIMEOUT:
+                with self.lock:
+                    if self.awaiting_confirm:
+                        self.owner = False
+                        self.pending = None
+                        self.detached_uuid = None
+                        self.played_at = 0.0
+                        self.awaiting_confirm = False
+                        self.awaiting_since = 0.0
+                        self._touch()
             return False
         if awaiting and expected and snap_uuid == expected:
             with self.lock:
-                self.awaiting_confirm = False
+                if self.awaiting_confirm:
+                    self.awaiting_confirm = False
+                    self.awaiting_since = 0.0
+                    self.version += 1
         if detached and snap_uuid == expected:
             # Плеер всё-таки на прежнем треке (удалённый ещё не заиграл).
             with self.lock:
@@ -2354,17 +2581,46 @@ class Queue:
             if snap_uuid:
                 self.note_uuid(snap_uuid)
             return False
-        if snap.get("play_state") != 1:
+        if play_state != 1:
             return False
         progress_at = snap.get("progress_at")
         if played_at and (not progress_at or progress_at <= played_at):
             return False               # прогресс ещё от прошлого трека
+        if resume_at and (not isinstance(progress_at, (int, float))
+                          or progress_at < resume_at):
+            # После паузы старый progress_at не должен считаться временем
+            # воспроизведения: ждём свежий сигнал прогресса.
+            need_refresh = False
+            with self.lock:
+                if now - self._refresh_at >= 2.0:
+                    self._refresh_at = now
+                    need_refresh = True
+            if need_refresh:
+                refresh = getattr(player, "request_refresh", None)
+                if callable(refresh):
+                    refresh()
+            return False
+        if not isinstance(progress_at, (int, float)):
+            return False
+        if now - progress_at > self.PROGRESS_MAX_AGE:
+            # Прогресс устарел (пауза, обрыв сигналов): не досчитываем остаток
+            # по старым данным, иначе после паузы очередь мгновенно перескочит.
+            need_refresh = False
+            with self.lock:
+                if now - self._refresh_at >= 2.0:
+                    self._refresh_at = now
+                    need_refresh = True
+            if need_refresh:
+                refresh = getattr(player, "request_refresh", None)
+                if callable(refresh):
+                    refresh()
+            return False
         meta = snap.get("meta") or {}
         duration = _int_or_zero(meta.get("duration"))
         progress = snap.get("progress")
         if duration <= 0 or not isinstance(progress, int):
             return False
-        elapsed = max(0.0, time.time() - progress_at)
+        elapsed = max(0.0, now - progress_at)
         remaining = duration - (progress + elapsed * 1000)
         if remaining > self.lead_ms:
             return False
@@ -2384,6 +2640,8 @@ class Player:
         self.hub = hub
         self.lock = threading.RLock()
         self.status_lock = threading.Lock()
+        self._connect_lock = threading.Lock()   # сериализация пользовательских connect()
+        self._open_lock = threading.Lock()      # одновременно открываем только один сокет
         self.link = None
         self.host = default_host or None
         self.want_connected = bool(default_host)
@@ -2397,7 +2655,11 @@ class Player:
         self._cover_req_pending = False
         self._cover_req_gen = 0
         self.cover_save_lock = threading.Lock()   # порядок записи обложек в кеш
+        self._cover_save_event = threading.Event()
+        self._cover_save_thread = None
         self.fav_cache = None        # {"uuids": [...], "at": time}
+        self._fav_fetch_lock = threading.Lock()
+        self._fav_epoch = 0
         self.state = blank_state()
         self.auto_reconnect = auto_reconnect
         self.verbose = verbose
@@ -2422,6 +2684,29 @@ class Player:
                 if not meta:
                     return
             COVERSTORE.save_player_cover(data, meta, uuid=uuid)
+
+    def _queue_cover_save(self):
+        """Поставить сохранение текущей обложки в фоновый поток.
+
+        Поток приёма сигналов не должен ждать диск и блокировки CoverStore.
+        Повторные сигналы коалесцируются: воркер всё равно берёт последнюю
+        подтверждённую обложку из состояния."""
+        with self.lock:
+            if self._cover_save_thread is None:
+                self._cover_save_thread = threading.Thread(
+                    target=self._cover_save_worker, daemon=True,
+                    name="hiby-cover-save")
+                self._cover_save_thread.start()
+        self._cover_save_event.set()
+
+    def _cover_save_worker(self):
+        while True:
+            self._cover_save_event.wait()
+            self._cover_save_event.clear()
+            try:
+                self._save_current_cover()
+            except Exception as e:
+                log("обложка не сохранена в кеш:", e)
 
     def snapshot(self):
         with self.lock:
@@ -2457,25 +2742,49 @@ class Player:
             self.state.update(kw)
         self.hub.publish(self.snapshot())
 
+    def _reset_playback(self):
+        """Сбросить состояние текущего трека (при смене/отключении).
+
+        Вызывается под self.lock или снаружи — lock реентерабельный.
+        """
+        with self.lock:
+            self.cover = None
+            self.cover_uuid = None
+            self.meta_uuid = None
+            self._uuid_epoch += 1
+            self._meta_epoch += 1
+            self._cover_epoch += 1
+            self._cover_req_pending = False
+            self._cover_req_gen += 1
+            self.state.update(
+                uuid=None, meta=None, progress=None, progress_at=None,
+                play_state=None, play_mode=None, playlist=None,
+                play_error=None, device={},
+                cover_version=self.state.get("cover_version", 0) + 1,
+            )
+
     # --- подключение
     def connect(self, host):
-        with self.lock:
-            self._drop_link()
-            self.host = host
-            self.want_connected = True
-        ok = self._open()
-        if ok:
-            _save_config(host=host)
-        else:
+        with self._connect_lock:
             with self.lock:
-                self.want_connected = False
-        return ok
+                self._drop_link()
+                self.host = host
+                self.want_connected = True
+            ok = self._open()
+            if ok:
+                _save_config(host=host)
+            else:
+                with self.lock:
+                    self.want_connected = False
+            return ok
 
     def disconnect(self):
         with self.lock:
             self.want_connected = False
             self.fav_cache = None
+            self._fav_epoch += 1
             self._drop_link()
+            self._reset_playback()
         self._update(connected=False, connecting=False, error=None)
 
     def close(self):
@@ -2484,6 +2793,7 @@ class Player:
             self.want_connected = False
             link, self.link = self.link, None
             if link:
+                link.on_signal = None
                 link.on_close = None
                 try:
                     link.sock.close()
@@ -2493,10 +2803,15 @@ class Player:
     def _drop_link(self):
         link, self.link = self.link, None
         if link:
+            link.on_signal = None
             link.on_close = None
             threading.Thread(target=link.close, daemon=True).start()
 
     def _open(self):
+        with self._open_lock:
+            return self._open_locked()
+
+    def _open_locked(self):
         host = self.host
         if not host:
             return False
@@ -2508,12 +2823,14 @@ class Player:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             sock.settimeout(None)
             link = Link(sock, verbose=self.verbose)
-            link.on_signal = self._on_signal
+            link.on_signal = (lambda action, vals, l=link:
+                              self._on_signal(l, action, vals))
             link.on_close = lambda: self._on_close(link)
             link.handshake()
         except Exception as e:
             log("подключение к", host, "не удалось:", e)
             if link is not None:
+                link.on_signal = None
                 link.on_close = None
                 try:
                     link.sock.close()
@@ -2527,22 +2844,36 @@ class Player:
             self._update(connected=False, connecting=False,
                          error="%s: %s" % (host, e))
             return False
+        stale = False
+        old = None
         with self.lock:
-            if self.host != host:          # пока коннектились, попросили другой хост
-                link.close()
-                return False
-            self.link = link
-            self.cover = None
-            self.cover_uuid = None
-            self.meta_uuid = None
-            self._uuid_epoch += 1
-            self._meta_epoch += 1
-            self._cover_epoch += 1
-            self._cover_req_pending = False
-            self._cover_req_gen += 1
-            self.fav_cache = None
-            self.state = blank_state()
-            self.state["host"] = host
+            if self.host != host or not self.want_connected:
+                # пока коннектились, попросили другой хост или закрыли мост
+                stale = True
+            else:
+                old, self.link = self.link, link
+                self.cover = None
+                self.cover_uuid = None
+                self.meta_uuid = None
+                self._uuid_epoch += 1
+                self._meta_epoch += 1
+                self._cover_epoch += 1
+                self._cover_req_pending = False
+                self._cover_req_gen += 1
+                self.fav_cache = None
+                self._fav_epoch += 1
+                self.state = blank_state()
+                self.state["host"] = host
+        if stale:
+            link.on_signal = None
+            link.on_close = None
+            threading.Thread(target=link.close, daemon=True).start()
+            return False
+        if old is not None and old is not link:
+            old.on_signal = None
+            old.on_close = None
+            threading.Thread(target=old.close, daemon=True).start()
+        QUEUE.arm_confirm_timeout()
         log("подключено:", host)
         self._update(connected=True, connecting=False)
         threading.Thread(target=self._initial_sync, args=(link,), daemon=True).start()
@@ -2551,6 +2882,9 @@ class Player:
     def _initial_sync(self, link):
         dev = {}
         for key, act in DEV_INFO_ACTIONS:
+            with self.lock:
+                if self.link is not link:
+                    return
             try:
                 r = link.call(act)
                 val = dev_value(key, r)
@@ -2558,6 +2892,9 @@ class Player:
                     dev[key] = val
             except Exception as e:
                 log("инфо об устройстве", key, "не получено:", e)
+        with self.lock:
+            if self.link is not link:
+                return
         self._update(device=dev)
         try:                                # крупные обложки: 720×720
             link.call(A_SET_COVER_SIZE, [("q", 720), ("q", 720)], wait=2.0)
@@ -2700,8 +3037,17 @@ class Player:
                 if art and self._cover_epoch != cover_epoch:
                     art = None           # сигнал с более свежей обложкой уже пришёл
                 uuid_in = changes.get("uuid")
-                if "uuid" in changes and changes["uuid"] != old_uuid:
+                uuid_changed = ("uuid" in changes
+                                and changes["uuid"] != old_uuid)
+                if uuid_changed:
                     self._uuid_epoch += 1
+                    if "meta" not in changes:
+                        # Нет тегов нового трека в этом же ответе — не оставляем
+                        # старые название/исполнителя/длительность.
+                        changes["meta"] = None
+                    changes.setdefault("progress", 0)
+                    changes["progress_at"] = time.time()
+                    changes["play_error"] = None
                 if ("meta" in changes
                         and changes["meta"] != self.state.get("meta")):
                     self._meta_epoch += 1
@@ -2711,7 +3057,7 @@ class Player:
                     if isinstance(changes["meta"], dict):
                         applied_meta = dict(changes["meta"])
                     need_save = True
-                elif "uuid" in changes and changes["uuid"] != old_uuid:
+                elif uuid_changed:
                     self.meta_uuid = None
                 if art:
                     self.cover = art
@@ -2739,11 +3085,18 @@ class Player:
             if self.link is not link:
                 return
             self.link = None
+            self._reset_playback()
         log("соединение с", self.host, "закрыто")
         self._update(connected=False, connecting=False,
                      error="плеер закрыл соединение")
 
-    def _on_signal(self, action, vals):
+    def _on_signal(self, link, action, vals=_MISSING):
+        if vals is _MISSING:            # прямой вызов в тестах: _on_signal(action, vals)
+            action, vals = link, action
+        else:
+            with self.lock:
+                if self.link is not link:
+                    return
         v = vals[0] if vals else None
         if action == A_PLAY_STATE:
             if v in (1, 2, 3):
@@ -2765,21 +3118,32 @@ class Player:
                 return
             with self.lock:
                 changed = v != self.state.get("uuid")
-            if changed or QUEUE.awaiting_confirm:
+            was_awaiting = QUEUE.awaiting_confirm
+            if changed or was_awaiting:
                 QUEUE.note_uuid(v)
             if changed:
                 # Обложка и теги прошлого трека не должны привязаться к новому:
                 # старая картинка остаётся в памяти, но current_cover её уже не
                 # отдаёт (cover_uuid ≠ uuid), а новая обложка ждёт свои теги.
+                # Метаданные/прогресс/ошибка прошлого трека тоже сбрасываются,
+                # иначе UI до прихода новых тегов показывает старую песню.
                 with self.lock:
                     if self.state.get("uuid") != v:
                         self.state["uuid"] = v
                         self._uuid_epoch += 1
                         self._cover_epoch += 1
+                        self._meta_epoch += 1
                         self.meta_uuid = None
+                        self.state["meta"] = None
+                        self.state["progress"] = 0
+                        self.state["progress_at"] = time.time()
+                        self.state["play_error"] = None
                         self.state["cover_version"] += 1
                 self.hub.publish(self.snapshot())
-                self._request_cover_async()   # не блокируем поток приёма
+                if v:
+                    self._request_cover_async()   # не блокируем поток приёма
+            elif was_awaiting:
+                self.hub.publish(self.snapshot())
         elif action == A_META_INFO:
             meta = _pick_meta(vals)
             if meta is _MISSING:
@@ -2798,7 +3162,7 @@ class Player:
             COVERSTORE.learn_song(meta.get("title"), meta.get("artist"))
             if has_cover:
                 # Обложка могла прийти раньше тегов — сохраняем её под ними.
-                self._save_current_cover()
+                self._queue_cover_save()
             if need_cover:
                 self._request_cover_async()
             self.hub.publish(self.snapshot())
@@ -2818,12 +3182,14 @@ class Player:
                 if ok:
                     # Сначала кеш (и обложка альбома), потом версия для клиента:
                     # иначе UI перезапросит старую картинку раньше записи.
-                    self._save_current_cover()
+                    # Запись в кеш — фоном, чтобы не тормозить поток приёма.
+                    self._queue_cover_save()
                     self.hub.publish(self.snapshot())
                 else:
                     # Обложка пришла раньше тегов/сменился трек — не привязываем
                     # её к неподтверждённым метаданным, а перечитываем статус.
-                    self._request_cover_async()
+                    if uuid:
+                        self._request_cover_async()
         elif action == A_PLAY_ERROR:
             self._update(play_error=v)
         elif action == A_RESET_DATA:
@@ -2871,6 +3237,10 @@ class Player:
         if link:
             threading.Thread(target=self.request_status, args=(link, cover),
                              daemon=True).start()
+
+    def request_refresh(self, cover=False):
+        """Фоновый запрос статуса (не блокирует вызывающий поток)."""
+        self._request_async(cover=cover)
 
     def _worker(self):
         """Одна попытка на старте; переподключение только после успешного сеанса."""
@@ -2959,7 +3329,9 @@ class Player:
     def control(self, cmd, value=None):
         link = self.require()
         if cmd == "toggle":
-            cmd = "pause" if self.state.get("play_state") == 1 else "play"
+            with self.lock:
+                playing = self.state.get("play_state") == 1
+            cmd = "pause" if playing else "play"
         if cmd == "play":
             r = link.call(A_SET_PLAY_STATE, [("y", 1)])
         elif cmd == "pause":
@@ -2983,11 +3355,33 @@ class Player:
             self.publish()
             r = link.call(A_PREV)
         elif cmd == "volume":
-            r = link.call(A_SET_VOLUME, [("y", int(value))])
-            self._update(volume=int(value))
+            try:
+                volume = int(value)
+            except (TypeError, ValueError):
+                raise ValueError("неверная громкость %r" % (value,))
+            max_volume = _int_or_zero(
+                (self.state.get("device") or {}).get("max_volume")) or 100
+            max_volume = min(max_volume, 255)      # тип y на проводе — uint8
+            if not (0 <= volume <= max_volume):
+                raise ValueError("громкость вне диапазона 0..%d" % max_volume)
+            r = link.call(A_SET_VOLUME, [("y", volume)])
+            if r[0] >= 0:
+                self._update(volume=volume)
         elif cmd == "seek":
-            r = link.call(A_SET_PROGRESS, [("u", int(value))])
-            self._update(progress=int(value), progress_at=time.time())
+            try:
+                pos = int(value)
+            except (TypeError, ValueError):
+                raise ValueError("неверная позиция %r" % (value,))
+            if pos < 0:
+                raise ValueError("позиция не может быть отрицательной")
+            duration = _int_or_zero(
+                (self.state.get("meta") or {}).get("duration"))
+            if duration and pos > duration:
+                pos = duration
+            pos = min(pos, 0xFFFFFFFF)             # тип u на проводе — uint32
+            r = link.call(A_SET_PROGRESS, [("u", pos)])
+            if r[0] >= 0:
+                self._update(progress=pos, progress_at=time.time())
         elif cmd == "mode":
             try:
                 value = int(value)
@@ -3018,7 +3412,9 @@ class Player:
             self._update(play_state={"play": 1, "pause": 2, "stop": 3}[cmd])
         if cmd in ("next", "prev"):
             # трек сменится не мгновенно: обновим состояние чуть позже
-            threading.Timer(0.6, self.request_status, args=(link, True)).start()
+            timer = threading.Timer(0.6, self.request_status, args=(link, True))
+            timer.daemon = True
+            timer.start()
         return {"ok": r[0] >= 0, "code": r[0]}
 
     def play_item(self, item):
@@ -3029,6 +3425,8 @@ class Player:
         return ok
 
     def play(self, body, from_queue=False):
+        if not isinstance(body, dict):
+            raise ValueError("ожидается JSON-объект")
         link = self.require()
         if from_queue:
             self.sync_queue_device()
@@ -3045,36 +3443,72 @@ class Player:
                     if self.set_device_mode(mode):
                         QUEUE.clear_device_lock()
         if body.get("track"):
-            r = link.play_track_uuid(uri_folder(body["dir"]), body["file"], body["track"])
+            dir_uri = str(body.get("dir") or "").strip()
+            file_name = str(body.get("file") or "").strip()
+            track = str(body.get("track") or "").strip()
+            if not (dir_uri and file_name and track):
+                raise ValueError("нужны dir, file и track")
+            r = link.play_track_uuid(uri_folder(dir_uri), file_name, track)
         elif body.get("uuid"):
-            r = link.play_uuid(body.get("uri") or URI_ALL_SONGS, body["uuid"])
+            uuid = str(body.get("uuid") or "").strip()
+            if not uuid:
+                raise ValueError("нужен uuid")
+            uri = str(body.get("uri") or URI_ALL_SONGS).strip() or URI_ALL_SONGS
+            r = link.play_uuid(uri, uuid)
         else:
-            index = int(body.get("index") or 0)
-            items = link.list_page(body["uri"], index, index)
+            try:
+                index = int(body.get("index") or 0)
+            except (TypeError, ValueError):
+                raise ValueError("неверный index %r" % (body.get("index"),))
+            if index < 0:
+                raise ValueError("index не может быть отрицательным")
+            uri = str(body.get("uri") or "").strip()
+            if not uri:
+                raise ValueError("нужен uri")
+            items = link.list_page(uri, index, index)
             if not items:
                 raise RuntimeError("список пуст или недоступен")
-            r = link.play_uuid(body["uri"], items[0]["uuid"])
+            r = link.play_uuid(uri, items[0]["uuid"])
         self.request_status(link, cover=True)
         return {"ok": r[0] >= 0, "code": r[0]}
 
     # --- избранное: штатный плейлист плеера 1#1@[08]
     def favourites(self, force=False):
-        """UUID всех треков в «Избранном» плеера (короткий кеш)."""
+        """UUID всех треков в «Избранном» плеера (короткий кеш).
+
+        Параллельные запросы не читают плейлист каждый раз: первый тянет
+        список, остальные ждут и берут общий результат.
+        """
         link = self.require()
-        with self.lock:
-            cache = self.fav_cache
-            if not force and cache and time.time() - cache["at"] < 15:
-                return list(cache["uuids"])
-        size = link.list_size(URI_FAVOURITES)
-        uuids = []
-        start = 0
-        while start < max(size, 0):
-            page = link.list_page(URI_FAVOURITES, start, min(start + 29, size - 1))
-            uuids += [it["uuid"] for it in page if it.get("uuid")]
-            start += 30
-        with self.lock:
-            self.fav_cache = {"uuids": uuids, "at": time.time()}
-        return uuids
+        if not force:
+            with self.lock:
+                cache = self.fav_cache
+                if cache and time.time() - cache["at"] < 15:
+                    return list(cache["uuids"])
+        with self._fav_fetch_lock:
+            if not force:
+                with self.lock:
+                    cache = self.fav_cache
+                    if cache and time.time() - cache["at"] < 15:
+                        return list(cache["uuids"])
+            with self.lock:
+                epoch = self._fav_epoch
+            size = link.list_size(URI_FAVOURITES)
+            uuids = []
+            start = 0
+            while start < max(size, 0):
+                page = link.list_page(URI_FAVOURITES, start,
+                                      min(start + 29, size - 1))
+                uuids += [it["uuid"] for it in page if it.get("uuid")]
+                start += 30
+            with self.lock:
+                if self.link is link and self._fav_epoch == epoch:
+                    self.fav_cache = {"uuids": uuids, "at": time.time()}
+                elif self.fav_cache:
+                    # Пока читали, избранное поменяли локально или переподключились:
+                    # не затираем более свежий кеш старым ответом.
+                    uuids = list(self.fav_cache["uuids"])
+            return uuids
 
     def set_favourite(self, uuid, value):
         """Добавить/убрать трек в «Избранном» на самом плеере."""
@@ -3087,21 +3521,24 @@ class Player:
         else:
             r = link.remove_from_playlist(URI_FAVOURITES, [uuid])
         ok = bool(r) and r[0] >= 0
+        result_uuids = None
         with self.lock:
             cache = self.fav_cache
-            uuids = list(cache["uuids"]) if cache else None
-            if ok and uuids is not None:
+            if ok and cache:
+                uuids = list(cache["uuids"])
                 if value and uuid not in uuids:
                     uuids.append(uuid)
                 elif not value:
                     uuids = [u for u in uuids if u != uuid]
                 self.fav_cache = {"uuids": uuids, "at": time.time()}
-            elif ok:
-                self.fav_cache = None
+                self._fav_epoch += 1
+                result_uuids = list(uuids)
         if ok:
-            threading.Timer(1.0, self._sync_favourites).start()
+            timer = threading.Timer(1.0, self._sync_favourites)
+            timer.daemon = True
+            timer.start()
         return {"ok": ok, "code": r[0] if r else -1,
-                "uuids": self.favourites()}
+                "uuids": result_uuids if result_uuids is not None else []}
 
     def _sync_favourites(self):
         try:
@@ -3113,7 +3550,10 @@ class Player:
 # ---------------------------------------------------------------------- HTTP
 STATIC = Path(os.environ.get("HIBY_STATIC") or str(Path(__file__).resolve().parent))
 WEB_PORT = int(os.environ.get("WEB_PORT", "8080"))
-WEB_BIND = os.environ.get("WEB_BIND", "0.0.0.0")
+# По умолчанию только локальный доступ. Для управления с телефона в LAN
+# запускайте server.py с WEB_BIND=0.0.0.0 (см. README).
+WEB_BIND = os.environ.get("WEB_BIND", "127.0.0.1")
+MAX_BODY = 1 << 20             # 1 МБ — больше JSON-запросам моста не нужно
 
 
 def _config_path():
@@ -3208,8 +3648,22 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _json_body(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        return json.loads(self.rfile.read(n) or b"{}") if n else {}
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("неверный Content-Length")
+        if n < 0:
+            raise ValueError("неверный Content-Length")
+        if n > MAX_BODY:
+            raise ValueError("тело запроса слишком большое")
+        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            raise ValueError("неверный JSON")
+        if not isinstance(body, dict):
+            raise ValueError("ожидается JSON-объект")
+        return body
 
     def _route(self, routes):
         u = urlparse(self.path)
@@ -3219,10 +3673,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": "not found"})
         try:
             fn(q)
-        except (RuntimeError, ValueError, KeyError, TimeoutError,
-                ConnectionError, OSError) as e:
-            code = 400 if isinstance(e, (ValueError, KeyError)) else 502
-            self._send(code, {"error": str(e)})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except (ValueError, KeyError, TypeError, struct.error) as e:
+            self._send(400, {"error": str(e) or e.__class__.__name__})
+        except (RuntimeError, TimeoutError, ConnectionError, OSError) as e:
+            self._send(502, {"error": str(e) or e.__class__.__name__})
+        except Exception as e:
+            log("http", self.path, "внутренняя ошибка:", e)
+            self._send(500, {"error": "внутренняя ошибка"})
 
     # --- GET
     def do_GET(self):
@@ -3231,7 +3690,7 @@ class Handler(BaseHTTPRequestHandler):
             "/index.html": lambda q: self._static("index.html"),
             "/api/state": lambda q: self._send(200, PLAYER.snapshot()),
             "/api/devices": lambda q: self._send(200, {"devices": DISCO.list(),
-                                                       "errors": DISCO.errors}),
+                                                       "errors": DISCO.errors_snapshot()}),
             "/api/events": self._events,
             "/api/cover": self._cover,
             "/api/album-cover": self._album_cover,
@@ -3339,6 +3798,19 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- POST
     def do_POST(self):
+        # Защита от CSRF: браузер не отправит application/json с чужого сайта
+        # без CORS-preflight (OPTIONS мы не обслуживаем), а обычная форма
+        # может прислать только text/plain / form-urlencoded.
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return self._send(415, {"error": "нужен Content-Type: application/json"})
+        origin = self.headers.get("Origin")
+        if origin:
+            parsed = urlparse(origin)
+            host = (self.headers.get("Host") or "").lower()
+            if (parsed.scheme not in ("http", "https")
+                    or parsed.netloc.lower() != host):
+                return self._send(403, {"error": "чужой Origin"})
         self._route({
             "/api/connect": self._connect,
             "/api/disconnect": lambda q: (PLAYER.disconnect(), self._send(200, {"ok": True})),
@@ -3349,9 +3821,22 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _connect(self, q):
-        host = (self._json_body().get("host") or "").strip()
-        if not host:
+        host = self._json_body().get("host")
+        if not isinstance(host, str):
             raise ValueError("нужен host")
+        host = host.strip()
+        if not host or len(host) > 255:
+            raise ValueError("нужен host")
+        name, sep, port = host.partition(":")
+        if not name or any(ch.isspace() or ch in "/\\@" for ch in name):
+            raise ValueError("неверный адрес плеера")
+        if sep:
+            try:
+                port_num = int(port)
+            except (TypeError, ValueError):
+                raise ValueError("неверный порт плеера")
+            if not (1 <= port_num <= 65535):
+                raise ValueError("неверный порт плеера")
         ok = PLAYER.connect(host)
         self._send(200 if ok else 502, PLAYER.snapshot())
 
@@ -3381,7 +3866,8 @@ class Handler(BaseHTTPRequestHandler):
             # Сначала кладём медиатеку в исходном порядке, а «вперемешку»
             # включаем как режим очереди: тогда «Подряд» вернёт обычный
             # порядок медиатеки, а не останется навсегда перемешанным.
-            added = QUEUE.add(queue_items_from_uri(b.get("uri")),
+            # Кнопка «+ Случайные песни» не передаёт uri — берём всю медиатеку.
+            added = QUEUE.add(queue_items_from_uri(b.get("uri") or URI_ALL_SONGS),
                               str(b.get("position") or "end"))
             if added:
                 if QUEUE.mode == 4:
@@ -3391,9 +3877,16 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     QUEUE.set_shuffle(True)
         elif action == "play":
-            item = QUEUE.play_index(int(b.get("index") or 0))
-            if item:
-                added = 1 if PLAYER.play_item(item) else 0
+            try:
+                index = int(b.get("index") if b.get("index") is not None else 0)
+            except (TypeError, ValueError):
+                raise ValueError("неверный index")
+            with PLAYER.lock:
+                origin = PLAYER.state.get("uuid")
+            item = QUEUE.play_index(index, from_uuid=origin)
+            if not item:
+                raise ValueError("нет трека с таким индексом")
+            added = 1 if PLAYER.play_item(item) else 0
         elif action == "remove":
             QUEUE.remove(b.get("id"))
         elif action == "move":

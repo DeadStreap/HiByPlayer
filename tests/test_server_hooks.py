@@ -1,10 +1,14 @@
 import json
 import os
+import struct
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -18,6 +22,15 @@ os.environ["HIBY_COVER_CACHE"] = str(_TMP / "covers")
 
 import app  # noqa: E402
 import server  # noqa: E402
+
+
+def wait_until(predicate, timeout=3.0, interval=0.005):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
 
 
 class BridgeInfoTests(unittest.TestCase):
@@ -36,6 +49,323 @@ class BridgeInfoTests(unittest.TestCase):
 
                 app.clear_bridge_info(8123)
                 self.assertFalse(path.exists())
+
+    def test_clear_bridge_info_does_not_touch_foreign_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(app, "data_dir", return_value=Path(tmp)):
+                path = Path(tmp) / "bridge.json"
+                path.write_text(json.dumps(
+                    {"port": 8123, "url": "http://127.0.0.1:8123",
+                     "pid": os.getpid() + 1}), encoding="utf-8")
+                app.clear_bridge_info(8123)
+                self.assertTrue(path.exists())
+                app.clear_bridge_info()
+                self.assertTrue(path.exists())
+                path.write_text(json.dumps({"port": 8123}),
+                                encoding="utf-8")
+                app.clear_bridge_info(8123)
+                self.assertFalse(path.exists())
+
+    def test_read_bridge_info_and_running_bridge_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(app, "data_dir", return_value=Path(tmp)):
+                path = Path(tmp) / "bridge.json"
+                self.assertIsNone(app.read_bridge_info())
+                path.write_text("[1, 2]", encoding="utf-8")
+                self.assertIsNone(app.read_bridge_info())
+                path.write_text("{broken", encoding="utf-8")
+                self.assertIsNone(app.read_bridge_info())
+                path.write_text(json.dumps({"port": 8234}), encoding="utf-8")
+                with mock.patch.object(app, "bridge_alive",
+                                       return_value=True) as alive:
+                    self.assertEqual(app.running_bridge_url(),
+                                     "http://127.0.0.1:8234/")
+                    alive.assert_called_once_with(8234)
+                with mock.patch.object(app, "bridge_alive",
+                                       return_value=False):
+                    self.assertIsNone(app.running_bridge_url())
+                path.write_text(json.dumps({"port": "8234"}),
+                                encoding="utf-8")
+                with mock.patch.object(app, "bridge_alive",
+                                       return_value=True):
+                    self.assertIsNone(app.running_bridge_url())
+
+
+class InstanceLockTests(unittest.TestCase):
+    def test_lock_is_exclusive_and_released(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(app, "data_dir", return_value=Path(tmp)):
+                first = app.acquire_instance_lock()
+                self.assertIsNotNone(first)
+                try:
+                    self.assertIsNone(app.acquire_instance_lock())
+                finally:
+                    app.release_instance_lock(first)
+                # Повторный release безопасен, замок снова свободен.
+                app.release_instance_lock(first)
+                second = app.acquire_instance_lock()
+                self.assertIsNotNone(second)
+                app.release_instance_lock(second)
+
+    def test_lock_acquire_failure_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(app, "data_dir", return_value=Path(tmp)):
+                blocker = open(Path(tmp) / "instance.lock", "a+b")
+                try:
+                    try:
+                        import msvcrt
+                        blocker.seek(0)
+                        msvcrt.locking(blocker.fileno(), msvcrt.LK_NBLCK, 1)
+                    except ImportError:
+                        import fcntl
+                        fcntl.flock(blocker.fileno(),
+                                    fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertIsNone(app.acquire_instance_lock())
+                finally:
+                    app.release_instance_lock(blocker)
+
+
+class FakeShellEvent:
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, handler):
+        self.handlers.append(handler)
+        return self
+
+    def fire(self):
+        return [handler() for handler in list(self.handlers)]
+
+
+class FakeShellWindow:
+    def __init__(self):
+        self.events = types.SimpleNamespace(
+            shown=FakeShellEvent(), loaded=FakeShellEvent(),
+            closing=FakeShellEvent())
+        self.scripts = []
+        self.kwargs = {}
+
+    def evaluate_js(self, script):
+        self.scripts.append(script)
+        return True
+
+
+class FakeWebview:
+    def __init__(self):
+        self.windows = []
+        self.start_kwargs = None
+
+    def create_window(self, title, url, **kwargs):
+        window = FakeShellWindow()
+        window.title = title
+        window.url = url
+        window.kwargs = kwargs
+        self.windows.append(window)
+        return window
+
+    def start(self, **kwargs):
+        self.start_kwargs = kwargs
+
+
+class FakeWindowApi:
+    instances = []
+
+    def __init__(self):
+        self._window = None
+        self._maximized = False
+        self._restore_bounds = None
+        self.bounds_calls = []
+        self.toggle_calls = 0
+        self.native_bounds_calls = 0
+        FakeWindowApi.instances.append(self)
+
+    def _bind(self, window):
+        self._window = window
+
+    def _set_maximized_bounds(self):
+        self.native_bounds_calls += 1
+
+    def _is_maximized(self):
+        return self._maximized
+
+    def toggle_maximize(self):
+        self.toggle_calls += 1
+        self._maximized = not self._maximized
+        return self._maximized
+
+    def apply_bounds(self, bounds):
+        self.bounds_calls.append(list(bounds))
+
+    def _bounds(self):
+        return [0, 0, 1280, 820]
+
+
+class OpenWindowTests(unittest.TestCase):
+    def open(self, saved, bounds_visible=True):
+        FakeWindowApi.instances.clear()
+        webview = FakeWebview()
+        patches = [
+            mock.patch.object(app, "WindowApi", FakeWindowApi),
+            mock.patch.object(app, "load_window_state", return_value=saved),
+            mock.patch.object(app, "bounds_visible",
+                              return_value=bounds_visible),
+            mock.patch.object(app, "system_background",
+                              return_value="#000"),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(app, "data_dir",
+                                   return_value=Path(tmp)):
+                app.open_window(webview, "http://127.0.0.1:8080/", False)
+        return webview, FakeWindowApi.instances[-1]
+
+    def test_maximized_without_saved_bounds_starts_maximized(self):
+        webview, api = self.open({"bounds": None, "maximized": True})
+        window = webview.windows[0]
+        self.assertIn("shell=1", window.url)
+        window.events.loaded.fire()
+        self.assertEqual(window.scripts, ["setShellMaximized(false)"])
+        window.events.shown.fire()
+        self.assertEqual(api.toggle_calls, 1)
+        self.assertTrue(api._is_maximized())
+        self.assertEqual(window.scripts[-1], "setShellMaximized(true)")
+        # Повторный shown не применяет геометрию дважды.
+        window.events.shown.fire()
+        self.assertEqual(api.toggle_calls, 1)
+
+    def test_saved_maximized_bounds_are_applied_on_shown(self):
+        saved = {"bounds": [10, 20, 900, 700], "maximized": True}
+        webview, api = self.open(saved)
+        window = webview.windows[0]
+        window.events.shown.fire()
+        self.assertEqual(api._restore_bounds, [10, 20, 910, 720])
+        self.assertEqual(api.toggle_calls, 1)
+        window.events.loaded.fire()
+        self.assertEqual(window.scripts[-1], "setShellMaximized(true)")
+
+    def test_saved_normal_bounds_are_applied_and_closing_saves(self):
+        saved = {"bounds": [10, 20, 900, 700], "maximized": False}
+        webview, api = self.open(saved)
+        window = webview.windows[0]
+        with mock.patch.object(app, "save_window_state") as save:
+            self.assertIsNone(window.events.closing.fire()[0])
+            save.assert_not_called()       # окно ещё не показывалось
+            window.events.shown.fire()
+            self.assertEqual(api.bounds_calls, [[10, 20, 900, 700]])
+            self.assertEqual(api.toggle_calls, 0)
+            self.assertIsNone(window.events.closing.fire()[0])
+            save.assert_called_once_with(api)
+        window.events.loaded.fire()
+        self.assertEqual(window.scripts[-1], "setShellMaximized(false)")
+
+    def test_offscreen_bounds_are_ignored(self):
+        saved = {"bounds": [10, 20, 900, 700], "maximized": False}
+        webview, api = self.open(saved, bounds_visible=False)
+        window = webview.windows[0]
+        self.assertEqual(window.kwargs["width"], 1280)
+        window.events.shown.fire()
+        self.assertEqual(api.bounds_calls, [])
+
+
+class RunFlowTests(unittest.TestCase):
+    def test_second_instance_opens_window_for_running_bridge(self):
+        fake_webview = types.ModuleType("webview")
+        with mock.patch.dict(sys.modules, {"webview": fake_webview}), \
+                mock.patch.object(app, "bridge_alive", return_value=False), \
+                mock.patch.object(app, "acquire_instance_lock",
+                                  return_value=None), \
+                mock.patch.object(app, "running_bridge_url",
+                                  return_value="http://127.0.0.1:8321/"), \
+                mock.patch.object(app, "open_window") as opened, \
+                mock.patch.object(app, "start_bridge") as start:
+            self.assertEqual(app.run(), 0)
+        opened.assert_called_once_with(fake_webview,
+                                       "http://127.0.0.1:8321/", False)
+        start.assert_not_called()
+
+    def test_first_instance_cleanup_order_on_error(self):
+        events = []
+
+        class FakeSrv:
+            def serve_forever(self):
+                events.append("serve")
+
+            def shutdown(self):
+                events.append("shutdown")
+
+            def server_close(self):
+                events.append("server_close")
+
+        fake_webview = types.ModuleType("webview")
+        lock = object()
+        srv = FakeSrv()
+        with mock.patch.dict(sys.modules, {"webview": fake_webview}), \
+                mock.patch.object(app, "bridge_alive", return_value=False), \
+                mock.patch.object(app, "acquire_instance_lock",
+                                  return_value=lock), \
+                mock.patch.object(app, "release_instance_lock") as release, \
+                mock.patch.object(app, "start_bridge",
+                                  return_value=(srv, 8123)), \
+                mock.patch.object(app, "wait_ready", return_value=True), \
+                mock.patch.object(app, "write_bridge_info") as wrote, \
+                mock.patch.object(app, "clear_bridge_info") as cleared, \
+                mock.patch.object(app, "open_window",
+                                  side_effect=RuntimeError("boom")), \
+                mock.patch.object(server.QUEUE, "flush",
+                                  side_effect=lambda: events.append("flush")), \
+                mock.patch.object(server.PLAYER, "close",
+                                  side_effect=lambda: events.append("player")):
+            with self.assertRaises(RuntimeError):
+                app.run()
+        wrote.assert_called_once_with(8123)
+        cleared.assert_called_once_with(8123)
+        self.assertEqual(events, ["serve", "flush", "player", "shutdown",
+                                  "server_close"])
+        release.assert_called_once_with(lock)
+
+    def test_startup_failure_releases_lock_without_touching_server(self):
+        fake_webview = types.ModuleType("webview")
+        lock = object()
+        with mock.patch.dict(sys.modules, {"webview": fake_webview}), \
+                mock.patch.object(app, "bridge_alive", return_value=False), \
+                mock.patch.object(app, "acquire_instance_lock",
+                                  return_value=lock), \
+                mock.patch.object(app, "start_bridge",
+                                  side_effect=RuntimeError("no port")), \
+                mock.patch.object(app, "release_instance_lock") as release, \
+                mock.patch.object(server, "PLAYER") as player, \
+                mock.patch.object(server, "QUEUE") as queue:
+            with self.assertRaises(RuntimeError):
+                app.run()
+        release.assert_called_once_with(lock)
+        player.close.assert_called_once()
+        queue.flush.assert_called_once()
+
+
+class LoggingTests(unittest.TestCase):
+    def test_setup_logging_rotates_and_replaces_bad_chars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "app.log"
+            path.write_bytes(b"x" * 1_000_001)
+            old_out, old_err = sys.stdout, sys.stderr
+            stream = None
+            try:
+                with mock.patch.object(app, "data_dir",
+                                       return_value=Path(tmp)):
+                    app.setup_logging()
+                stream = sys.stdout
+                self.assertIs(sys.stderr, stream)
+                self.assertTrue((Path(tmp) / "app.log.1").exists())
+                stream.write("bad \ud800 ok\n")
+                stream.flush()
+            finally:
+                sys.stdout, sys.stderr = old_out, old_err
+                if stream is not None:
+                    stream.close()
+            text = (Path(tmp) / "app.log").read_text(encoding="utf-8")
+            self.assertIn("ok", text)
 
 
 class WindowStateTests(unittest.TestCase):
@@ -272,6 +602,124 @@ class FavouriteTests(unittest.TestCase):
 
         self.assertTrue(r["ok"])
         self.assertEqual(calls[0], ("remove", server.URI_FAVOURITES, ["u1"]))
+
+    def test_set_favourite_uses_cache_without_rereading_player_list(self):
+        player = server.Player(server.Hub())
+        calls = []
+
+        class Link:
+            def add_to_playlist(self, source, playlist, uuids):
+                calls.append("add")
+                return [1]
+
+            def remove_from_playlist(self, playlist, uuids):
+                calls.append("remove")
+                return [1]
+
+            def list_size(self, uri):
+                calls.append("list_size")
+                return 3
+
+            def list_page(self, uri, start, end):
+                calls.append("list_page")
+                return [{"uuid": "u%d" % i} for i in range(start, end + 1)]
+
+        player.link = Link()
+        player.fav_cache = {"uuids": ["u1"], "at": time.time()}
+        with mock.patch.object(player, "_sync_favourites"):
+            r = player.set_favourite("u2", True)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["uuids"], ["u1", "u2"])
+        self.assertEqual(calls, ["add"])
+
+        with mock.patch.object(player, "_sync_favourites"):
+            r = player.set_favourite("u1", False)
+        self.assertEqual(r["uuids"], ["u2"])
+        self.assertEqual(calls, ["add", "remove"])
+
+    def test_set_favourite_without_cache_does_not_read_list(self):
+        player, _calls = self.make_player()
+        list_calls = []
+        link = player.link
+
+        def size(uri):
+            list_calls.append("size")
+            return 3
+
+        def page(uri, start, end):
+            list_calls.append("page")
+            return []
+
+        link.list_size = size
+        link.list_page = page
+        player.fav_cache = None
+        with mock.patch.object(player, "_sync_favourites"):
+            r = player.set_favourite("u1", True)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["uuids"], [])
+        self.assertEqual(list_calls, [])
+        self.assertIsNone(player.fav_cache)
+
+    def test_favourites_parallel_requests_read_player_once(self):
+        player = server.Player(server.Hub())
+        started, release = threading.Event(), threading.Event()
+        calls = []
+
+        class Link:
+            def list_size(self, uri):
+                calls.append(("size", uri))
+                started.set()
+                release.wait(5)
+                return 2
+
+            def list_page(self, uri, start, end):
+                calls.append(("page", uri, start, end))
+                return [{"uuid": "u%d" % i} for i in range(start, end + 1)]
+
+        player.link = Link()
+        out = []
+        threads = [threading.Thread(target=lambda: out.append(player.favourites()))
+                   for _ in range(3)]
+        for t in threads:
+            t.start()
+        self.assertTrue(started.wait(3))
+        time.sleep(0.05)          # остальные потоки успевают встать в ожидание
+        release.set()
+        for t in threads:
+            t.join(3)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(out, [["u0", "u1"]] * 3)
+        self.assertEqual([c[0] for c in calls], ["size", "page"])
+
+    def test_stale_favourites_response_does_not_override_local_change(self):
+        player = server.Player(server.Hub())
+        started, release = threading.Event(), threading.Event()
+
+        class Link:
+            def list_size(self, uri):
+                started.set()
+                release.wait(5)
+                return 1
+
+            def list_page(self, uri, start, end):
+                return [{"uuid": "old"}]
+
+            def add_to_playlist(self, source, playlist, uuids):
+                return [1]
+
+        player.link = Link()
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("fav", player.favourites()))
+        t.start()
+        self.assertTrue(started.wait(3))
+        with mock.patch.object(player, "_sync_favourites"):
+            player.fav_cache = {"uuids": ["old"], "at": time.time()}
+            player.set_favourite("new", True)
+        release.set()
+        t.join(3)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(out["fav"], ["old", "new"])
+        self.assertEqual(player.favourites(), ["old", "new"])
 
 
 class QueueTests(unittest.TestCase):
@@ -1398,6 +1846,8 @@ class PlayerCoverTests(unittest.TestCase):
         fresh = b"\xff\xd8\xff" + b"x" * 9000
         with mock.patch.object(server, "COVERSTORE") as store:
             player._on_signal(server.A_COVER, [fresh])
+            self.assertTrue(wait_until(
+                lambda: store.save_player_cover.call_count == 1))
 
         self.assertEqual(player.cover, fresh)
         self.assertEqual(player.cover_uuid, "u1")
@@ -1416,6 +1866,8 @@ class PlayerCoverTests(unittest.TestCase):
                "/music/new.flac", "", 1234, "", "", "", "", "", "", ""]
         with mock.patch.object(server, "COVERSTORE") as store:
             player._on_signal(server.A_META_INFO, [row])
+            self.assertTrue(wait_until(
+                lambda: store.save_player_cover.call_count == 1))
 
         self.assertEqual(player.state["meta"]["album"], "New Album")
         self.assertEqual(player.state["meta"]["artist"], "New Artist")
@@ -1424,6 +1876,64 @@ class PlayerCoverTests(unittest.TestCase):
         self.assertEqual(data, fresh)
         self.assertEqual(meta["album"], "New Album")
         self.assertEqual(meta["title"], "New Song")
+
+    def test_cover_signal_does_not_wait_for_slow_save(self):
+        player = server.Player(server.Hub())
+        meta = {"title": "Song", "artist": "Artist", "album": "Album"}
+        player.state.update(uuid="u1", meta=meta)
+        player.meta_uuid = "u1"
+        fresh = b"\xff\xd8\xff" + b"x" * 9000
+        newer = b"\xff\xd8\xff" + b"y" * 9000
+        started, release, finished = (threading.Event(), threading.Event(),
+                                      threading.Event())
+
+        def slow_save(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            finished.set()
+
+        with mock.patch.object(server, "COVERSTORE") as store:
+            store.save_player_cover.side_effect = slow_save
+            t0 = time.time()
+            player._on_signal(server.A_COVER, [fresh])
+            self.assertLess(time.time() - t0, 0.5)
+            self.assertTrue(started.wait(2))
+            # Пока идёт медленная запись, сигналы не ждут её и коалесцируются.
+            t0 = time.time()
+            player._on_signal(server.A_COVER, [newer])
+            player._on_signal(server.A_COVER, [newer])
+            self.assertLess(time.time() - t0, 0.5)
+            release.set()
+            self.assertTrue(finished.wait(2))
+            self.assertTrue(wait_until(
+                lambda: store.save_player_cover.call_count == 2))
+            time.sleep(0.05)
+            self.assertEqual(store.save_player_cover.call_count, 2)
+            self.assertEqual(store.save_player_cover.call_args[0][0], newer)
+
+    def test_meta_signal_does_not_wait_for_slow_save(self):
+        player = server.Player(server.Hub())
+        meta = {"title": "New", "artist": "Artist", "album": "Album"}
+        player.state.update(uuid="u1", meta=meta)
+        player.meta_uuid = "u1"
+        player.cover, player.cover_uuid = b"\xff\xd8\xff" + b"c" * 9000, "u1"
+        started, release = threading.Event(), threading.Event()
+
+        def slow_save(*args, **kwargs):
+            started.set()
+            release.wait(5)
+
+        row = ["New", "Artist", "Album", "2020", "Rock", "/music/new.flac",
+               "", 1234, "", "", "", "", "", "", ""]
+        with mock.patch.object(server, "COVERSTORE") as store:
+            store.save_player_cover.side_effect = slow_save
+            t0 = time.time()
+            player._on_signal(server.A_META_INFO, [row])
+            self.assertLess(time.time() - t0, 0.5)
+            self.assertTrue(started.wait(2))
+            release.set()
+            self.assertTrue(wait_until(
+                lambda: store.save_player_cover.call_count == 1))
 
     def test_unconfirmed_cover_is_not_saved(self):
         player = server.Player(server.Hub())
@@ -2075,6 +2585,113 @@ class CoverStoreTests(unittest.TestCase):
         self.assertEqual(server.CoverStore._pick(
             both, "Right Artist", "Song"), "http://right")
 
+    def test_pick_matches_reordered_title_tokens(self):
+        url = "http://ok"
+        cands = [("Right Artist", "The Song (Remastered)", url)]
+        self.assertEqual(server.CoverStore._pick(
+            cands, "Artist Right", "Song Remastered"), url)
+
+    def test_through_waiter_gets_result_not_cached_miss(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            miss_key = store.key_of("Missing", "Artist")
+            good_key = store.key_of("Album", "Artist")
+            store.mem[miss_key] = None
+            started, release = threading.Event(), threading.Event()
+            fresh = b"\xff\xd8\xff" + b"W" * 9000
+
+            def resolve():
+                started.set()
+                self.assertTrue(release.wait(5))
+                return fresh
+
+            out = {}
+            owner = threading.Thread(
+                target=lambda: out.setdefault(
+                    "owner", store._through([good_key], resolve)))
+            owner.start()
+            self.assertTrue(started.wait(3))
+            waiter = threading.Thread(
+                target=lambda: out.setdefault(
+                    "waiter", store._through([miss_key, good_key], resolve)))
+            waiter.start()
+            time.sleep(0.05)
+            release.set()
+            owner.join(3)
+            waiter.join(3)
+            self.assertFalse(owner.is_alive())
+            self.assertFalse(waiter.is_alive())
+            self.assertEqual(out.get("owner"), fresh)
+            self.assertEqual(out.get("waiter"), fresh)
+
+    def test_concurrent_writes_use_unique_temp_files(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            key = "k" * 40
+            datas = [b"\xff\xd8\xff" + bytes([i]) * 9000 for i in range(1, 5)]
+            barrier = threading.Barrier(len(datas))
+            errors = []
+
+            def writer(data):
+                try:
+                    barrier.wait(3)
+                    store._write(key, data, force=True)
+                except Exception as e:       # pragma: no cover - диагностика
+                    errors.append(e)
+
+            threads = [threading.Thread(target=writer, args=(d,))
+                       for d in datas]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(5)
+            self.assertEqual(errors, [])
+            files = list(Path(tmp).iterdir())
+            self.assertFalse(any(p.name.endswith(".part") for p in files))
+            self.assertEqual([p.name for p in files], [key + ".jpg"])
+            self.assertIn(files[0].read_bytes(), datas)
+
+    def test_local_index_walk_does_not_hold_store_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Artist" / "Album").mkdir(parents=True)
+            store = server.CoverStore()
+            started, release = threading.Event(), threading.Event()
+            real_walk = os.walk
+
+            def slow_walk(*args, **kwargs):
+                started.set()
+                release.wait(5)
+                return real_walk(*args, **kwargs)
+
+            out = {}
+            with mock.patch.object(server, "LOCAL_MUSIC_DIR", tmp), \
+                    mock.patch.object(server.os, "walk", side_effect=slow_walk):
+                t = threading.Thread(
+                    target=lambda: out.setdefault("idx", store._local_index()))
+                t.start()
+                self.assertTrue(started.wait(3))
+                self.assertTrue(store.lock.acquire(blocking=False))
+                store.lock.release()
+                release.set()
+                t.join(3)
+                self.assertFalse(t.is_alive())
+            self.assertIn(store._dir_key("Album"), out["idx"])
+            self.assertIn(store._dir_key("Artist"), out["idx"])
+
+    def test_local_index_refreshes_after_ttl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "New Album").mkdir()
+            store = server.CoverStore()
+            store.dir_index = {}
+            store.dir_index_at = time.time()
+            with mock.patch.object(server, "LOCAL_MUSIC_DIR", tmp):
+                self.assertEqual(store._local_index(), {})
+                store.dir_index_at = time.time() - store.DIR_INDEX_TTL - 1
+                self.assertIn(store._dir_key("New Album"),
+                              store._local_index())
+
 
 class CatalogTests(unittest.TestCase):
     @staticmethod
@@ -2114,6 +2731,646 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(data["artists"]), 1)
         self.assertEqual(len(data["albums"]), 1)
         self.assertEqual(data["albums"][0]["tracks"], 2)
+
+
+class CatalogIndexTests(unittest.TestCase):
+    class SlowLink:
+        def __init__(self):
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.calls = []
+
+        def list_size(self, uri):
+            self.calls.append(uri)
+            if uri == server.URI_ALL_SONGS:
+                self.started.set()
+                self.release.wait(5)
+                return 1
+            return 0
+
+        def list_page(self, uri, start, end):
+            self.calls.append((uri, start, end))
+            if uri == server.URI_ALL_SONGS and start == 0:
+                return [{"name": "One", "artist": "Artist", "uuid": "u1"}]
+            return []
+
+    @staticmethod
+    def fake_player(link):
+        player = mock.Mock()
+        player.host = "h"
+        player.require.return_value = link
+        return player
+
+    def test_network_fetch_does_not_hold_catalog_lock(self):
+        link = self.SlowLink()
+        with mock.patch.object(server, "PLAYER", self.fake_player(link)), \
+                mock.patch.dict(server.CATALOG,
+                                {"host": None, "at": 0.0, "data": None}):
+            out = {}
+            t = threading.Thread(
+                target=lambda: out.setdefault("data", server.catalog_index()))
+            t.start()
+            try:
+                self.assertTrue(link.started.wait(3))
+                # Пока идёт сетевой запрос, кеш каталога не заблокирован.
+                self.assertTrue(server.CATALOG_LOCK.acquire(blocking=False))
+                server.CATALOG_LOCK.release()
+            finally:
+                link.release.set()
+                t.join(3)
+            self.assertFalse(t.is_alive())
+            self.assertTrue(out["data"]["ready"])
+            self.assertEqual(out["data"]["host"], "h")
+
+    def test_parallel_catalog_requests_fetch_library_once(self):
+        link = self.SlowLink()
+        with mock.patch.object(server, "PLAYER", self.fake_player(link)), \
+                mock.patch.dict(server.CATALOG,
+                                {"host": None, "at": 0.0, "data": None}):
+            out = []
+            threads = [threading.Thread(
+                target=lambda: out.append(server.catalog_index()))
+                for _ in range(3)]
+            for t in threads:
+                t.start()
+            self.assertTrue(link.started.wait(3))
+            time.sleep(0.05)
+            link.release.set()
+            for t in threads:
+                t.join(3)
+                self.assertFalse(t.is_alive())
+        self.assertEqual(len(out), 3)
+        self.assertTrue(all(d["ready"] for d in out))
+        self.assertEqual(
+            sum(1 for c in link.calls if c == server.URI_ALL_SONGS), 1)
+
+
+class FrameReaderTests(unittest.TestCase):
+    @staticmethod
+    def frame(seq, payload=b"", idx=0, remaining=None):
+        flen = server.FRAME_HDR + len(payload)
+        if remaining is None:
+            remaining = flen
+        tail = struct.pack("<HIIII", server.FRAME_VERSION, flen, idx, seq,
+                           remaining) + payload
+        return struct.pack("<IH", server.FRAME_MAGIC,
+                           server.crc16(tail)) + tail
+
+    @staticmethod
+    def message(msg_id=7, sig="s", body=b""):
+        return server.Message(server.MSG_SIGNAL, msg_id, 0, sig, body)
+
+    def test_fragmented_message_roundtrip(self):
+        body = struct.pack("<I", 5) + b"hello\0" + b"x" * 5000
+        msg = self.message(body=body)
+        reader = server.FrameReader()
+        wire = b"".join(server.frames_for(msg, 123))
+        got = []
+        for i in range(0, len(wire), 137):
+            got += reader.feed(wire[i:i + 137])
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0].type, server.MSG_SIGNAL)
+        self.assertEqual(got[0].id, msg.id)
+        self.assertEqual(got[0].sig, "s")
+        self.assertEqual(got[0].body, body)
+
+    def test_pending_limit_drops_oldest_and_keeps_receiving(self):
+        reader = server.FrameReader()
+        reader.MAX_PENDING = 2
+        for seq in (1, 2, 3):
+            self.assertEqual(reader.feed(
+                self.frame(seq, b"x", remaining=100)), [])
+        self.assertEqual(set(reader.pending), {2, 3})
+        msg = self.message(msg_id=9)
+        out = reader.feed(b"".join(server.frames_for(msg, 4)))
+        self.assertEqual([m.id for m in out], [9])
+        self.assertNotIn(4, reader.pending)
+
+    def test_too_many_parts_drops_message_but_reader_recovers(self):
+        reader = server.FrameReader()
+        reader.MAX_PARTS = 2
+        for idx in range(3):
+            self.assertEqual(reader.feed(
+                self.frame(5, b"x", idx=idx, remaining=1000)), [])
+        self.assertNotIn(5, reader.pending)
+        self.assertEqual(reader._pending_bytes, 0)
+        msg = self.message(msg_id=11)
+        out = reader.feed(b"".join(server.frames_for(msg, 12)))
+        self.assertEqual([m.id for m in out], [11])
+
+    def test_pending_bytes_limit_drops_oversized_message(self):
+        reader = server.FrameReader()
+        reader.MAX_PENDING_BYTES = 10
+        self.assertEqual(reader.feed(
+            self.frame(6, b"12345678", remaining=1000)), [])
+        self.assertIn(6, reader.pending)
+        self.assertEqual(reader.feed(
+            self.frame(6, b"abcdefgh", idx=1, remaining=1000)), [])
+        self.assertNotIn(6, reader.pending)
+        self.assertEqual(reader._pending_bytes, 0)
+        # Возвращаем рабочий лимит и проверяем, что чтение восстановилось.
+        reader.MAX_PENDING_BYTES = 8 << 20
+        msg = self.message(msg_id=13)
+        out = reader.feed(b"".join(server.frames_for(msg, 14)))
+        self.assertEqual([m.id for m in out], [13])
+
+    def test_oversized_garbage_buffer_is_trimmed(self):
+        reader = server.FrameReader()
+        reader.MAX_BUF = 64
+        reader.feed(b"\x01" * 500)
+        self.assertLessEqual(len(reader.buf), 64)
+        msg = self.message(msg_id=15)
+        out = reader.feed(b"".join(server.frames_for(msg, 16)))
+        self.assertEqual([m.id for m in out], [15])
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_parse_beacon_json_cannot_override_source(self):
+        info = server.parse_beacon(
+            json.dumps({"name": "R1", "source": "evil"}).encode("utf-8"),
+            "10.0.0.5")
+        self.assertEqual(info["source"], "10.0.0.5")
+        self.assertEqual(info["name"], "R1")
+
+        bad = server.parse_beacon(b"\xff\xfe", "1.2.3.4")
+        self.assertEqual(bad["source"], "1.2.3.4")
+        self.assertEqual(bad["raw_hex"], "fffe")
+
+        arr = server.parse_beacon(b"[1, 2]", "1.2.3.4")
+        self.assertEqual(arr["source"], "1.2.3.4")
+        self.assertEqual(arr["raw_hex"], b"[1, 2]".hex())
+
+        odd = server.parse_beacon(
+            json.dumps({"name": 123, "deviceName": "Dev"}).encode("utf-8"),
+            "1.2.3.4")
+        self.assertEqual(odd["name"], "")
+        self.assertEqual(odd["deviceName"], "Dev")
+
+    def test_list_handles_odd_names_and_expired_devices(self):
+        disco = server.Discovery(enabled=False)
+        now = time.time()
+        with disco.lock:
+            disco.devices["b"] = {"host": "b", "name": "Zeta", "seen": now}
+            disco.devices["a"] = {"host": "a", "name": "Alpha", "seen": now}
+            disco.devices["c"] = {"host": "c", "name": 5, "seen": now}
+            disco.devices["d"] = {"host": "d", "name": None, "seen": now}
+            disco.devices["old"] = {"host": "old", "name": "Old",
+                                    "seen": now - disco.TTL - 1}
+        items = disco.list()
+        hosts = [d["host"] for d in items]
+        self.assertNotIn("old", hosts)
+        expected = sorted(hosts, key=lambda h: str(
+            {"a": "Alpha", "b": "Zeta", "c": 5, "d": "d"}.get(h, "")))
+        self.assertEqual(hosts, expected)
+
+    def test_listen_loop_errors_are_locked_and_socket_closed(self):
+        class BadSock:
+            def __init__(self):
+                self.closed = False
+
+            def recvfrom(self, n):
+                raise OSError("boom")
+
+            def close(self):
+                self.closed = True
+
+        class TestDiscovery(server.Discovery):
+            def __init__(self, sock=None, fail=False):
+                super().__init__(enabled=False)
+                self._sock = sock
+                self._fail = fail
+
+            def _open_socket(self, kind):
+                if self._fail:
+                    raise OSError("no socket")
+                return self._sock
+
+        sock = BadSock()
+        disco = TestDiscovery(sock)
+        disco._listen_loop("bcast")
+        self.assertTrue(sock.closed)
+
+        bad = TestDiscovery(fail=True)
+        bad._listen_loop("mcast")
+        self.assertEqual(bad.errors_snapshot(), ["mcast: no socket"])
+        self.assertEqual(bad.errors, ["mcast: no socket"])
+
+
+class LinkLifecycleTests(unittest.TestCase):
+    class FakeSock:
+        def __init__(self):
+            self.closed = threading.Event()
+            self.sent = []
+
+        def recv(self, n):
+            self.closed.wait(2)
+            return b""
+
+        def sendall(self, data):
+            self.sent.append(data)
+
+        def close(self):
+            self.closed.set()
+
+    def test_fire_and_forget_does_not_leak_pending(self):
+        link = server.Link(self.FakeSock())
+        try:
+            link.call(server.A_PROGRESS, wait=0)
+            self.assertEqual(link.pending, {})
+            self.assertTrue(link.sock.sent)
+        finally:
+            link.sock.close()
+
+    def test_timeout_clears_pending(self):
+        link = server.Link(self.FakeSock())
+        try:
+            with self.assertRaises(TimeoutError):
+                link.call(server.A_PLAY_STATE, wait=0.05)
+            self.assertEqual(link.pending, {})
+        finally:
+            link.sock.close()
+
+    def test_close_clears_pending_and_wakes_waiters(self):
+        link = server.Link(self.FakeSock())
+        errors = []
+
+        def waiter():
+            try:
+                link.call(server.A_PLAY_STATE, wait=5)
+            except Exception as e:
+                errors.append(e)
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        deadline = time.time() + 1
+        while not link.pending and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(link.pending), 1)
+        link.sock.close()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(link.pending, {})
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], ConnectionError)
+
+    def test_next_msg_id_skips_pending(self):
+        link = server.Link(self.FakeSock())
+        try:
+            link.pending[11] = (threading.Event(), [])
+            with link.lock:
+                self.assertEqual(link._next_msg_id_locked(), 12)
+        finally:
+            link.sock.close()
+
+
+class PlayerStateResetTests(unittest.TestCase):
+    def test_signal_from_old_link_is_ignored(self):
+        player = server.Player(server.Hub())
+        old, new = object(), object()
+        player.link = new
+        player._on_signal(old, server.A_VOLUME, [55])
+        self.assertIsNone(player.state["volume"])
+        player._on_signal(new, server.A_VOLUME, [55])
+        self.assertEqual(player.state["volume"], 55)
+
+    def test_track_change_clears_stale_meta_progress_and_error(self):
+        player = server.Player(server.Hub())
+        player.state.update(uuid="u1", cover_version=2,
+                            meta={"title": "Old", "duration": 1000},
+                            progress=900, progress_at=time.time() - 5,
+                            play_error=3)
+        with mock.patch.object(server.QUEUE, "note_uuid") as note:
+            player._on_signal(server.A_PLAY_UUID, ["u2"])
+
+        self.assertEqual(player.state["uuid"], "u2")
+        self.assertIsNone(player.state["meta"])
+        self.assertEqual(player.state["progress"], 0)
+        self.assertIsNone(player.state["play_error"])
+        self.assertEqual(player.state["cover_version"], 3)
+        note.assert_called_once_with("u2")
+
+    def test_disconnect_clears_playback_state(self):
+        class Link:
+            def __init__(self):
+                self.on_signal = object()
+                self.on_close = object()
+
+            def close(self):
+                pass
+
+        player = server.Player(server.Hub())
+        link = Link()
+        player.link = link
+        player.state.update(uuid="u1", meta={"title": "Old"},
+                            progress=500, progress_at=time.time(),
+                            play_state=1, device={"model": "R1"},
+                            cover_version=4)
+        player.cover, player.cover_uuid = b"art", "u1"
+
+        player.disconnect()
+
+        self.assertIsNone(player.link)
+        self.assertIsNone(link.on_signal)
+        self.assertIsNone(link.on_close)
+        self.assertIsNone(player.cover)
+        self.assertIsNone(player.cover_uuid)
+        self.assertFalse(player.state["connected"])
+        self.assertIsNone(player.state["uuid"])
+        self.assertIsNone(player.state["meta"])
+        self.assertIsNone(player.state["progress"])
+        self.assertEqual(player.state["device"], {})
+        self.assertEqual(player.state["cover_version"], 5)
+
+    def test_on_close_ignores_old_link(self):
+        player = server.Player(server.Hub())
+        old, new = object(), object()
+        player.link = new
+        player.state.update(uuid="u1", meta={"title": "Still here"})
+
+        player._on_close(old)
+        self.assertIs(player.link, new)
+        self.assertEqual(player.state["meta"], {"title": "Still here"})
+
+        player._on_close(new)
+        self.assertIsNone(player.link)
+        self.assertIsNone(player.state["meta"])
+        self.assertFalse(player.state["connected"])
+        self.assertIn("закрыл", player.state["error"])
+
+
+class PlayerInputValidationTests(unittest.TestCase):
+    def make_player(self):
+        class Link:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, act, args=None, wait=3.0, with_sig=False):
+                self.calls.append((act, args))
+                return [0]
+
+        player = server.Player(server.Hub())
+        player.auto_reconnect = False
+        player.link = Link()
+        return player
+
+    def test_volume_and_seek_validation(self):
+        player = self.make_player()
+        for bad in (-1, 101, "abc", None, 1000):
+            with self.assertRaises(ValueError):
+                player.control("volume", bad)
+        with self.assertRaises(ValueError):
+            player.control("seek", -5)
+        with self.assertRaises(ValueError):
+            player.control("seek", "x")
+        self.assertEqual(player.link.calls, [])
+
+        self.assertTrue(player.control("volume", 50)["ok"])
+        self.assertEqual(player.state["volume"], 50)
+        self.assertTrue(player.control("seek", 1234)["ok"])
+        self.assertEqual(player.state["progress"], 1234)
+
+    def test_play_rejects_bad_requests(self):
+        player = self.make_player()
+        for body in ("not a dict", {"index": -1, "uri": "x"},
+                     {"index": 0}, {"track": "1"},
+                     {"uuid": "   "}):
+            with self.assertRaises(ValueError):
+                player.play(body)
+        self.assertEqual(player.link.calls, [])
+
+    def test_control_errors_do_not_update_state(self):
+        player = self.make_player()
+
+        def fail(act, args=None, wait=3.0, with_sig=False):
+            player.link.calls.append((act, args))
+            return [-1]
+
+        player.link.call = fail
+        player.state["volume"] = 30
+        player.state["progress"] = 100
+        result = player.control("volume", 60)
+        self.assertFalse(result["ok"])
+        self.assertEqual(player.state["volume"], 30)
+        result = player.control("seek", 500)
+        self.assertFalse(result["ok"])
+        self.assertEqual(player.state["progress"], 100)
+
+
+class QueuePauseAndConfirmTests(unittest.TestCase):
+    def make_queue(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([
+            {"uuid": "u1", "name": "One", "uri": "a"},
+            {"uuid": "u2", "name": "Two", "uri": "b"},
+        ], "end")
+        return queue
+
+    def test_pause_then_resume_does_not_skip_on_stale_progress(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+        queue.note_uuid("u1")
+        played = []
+
+        class Player:
+            def __init__(self):
+                self.state = {"uuid": "u1", "play_state": 2, "progress": 900,
+                              "progress_at": time.time() - 30,
+                              "meta": {"duration": 1000}}
+
+            def snapshot(self):
+                return dict(self.state)
+
+            def play(self, body, from_queue=False):
+                played.append(body)
+                return {"ok": True}
+
+        player = Player()
+        self.assertFalse(queue.tick(player))       # пауза
+        player.state["play_state"] = 1             # возобновили, прогресс старый
+        self.assertFalse(queue.tick(player))
+        self.assertEqual(played, [])
+        player.state["progress_at"] = time.time()  # пришёл свежий прогресс
+        self.assertTrue(queue.tick(player))
+        self.assertEqual(played[0]["uuid"], "u2")
+
+    def test_stale_progress_while_playing_waits_for_refresh(self):
+        queue = self.make_queue()
+        queue.play_index(0)
+        queue.note_uuid("u1")
+        played = []
+
+        class Player:
+            def snapshot(self):
+                return {"uuid": "u1", "play_state": 1, "progress": 1000,
+                        "progress_at": time.time() - 30,
+                        "meta": {"duration": 1000}}
+
+            def play(self, body, from_queue=False):
+                played.append(body)
+                return {"ok": True}
+
+        self.assertFalse(queue.tick(Player()))
+        self.assertEqual(played, [])
+        self.assertEqual(queue.snapshot()["pos"], 0)
+
+    def test_dormant_queue_play_ignores_old_track_signal(self):
+        queue = self.make_queue()
+        queue.play_index(0, from_uuid="old-track")
+        queue.note_uuid("old-track")               # запоздавший сигнал прошлого
+        self.assertTrue(queue.snapshot()["owner"])
+        self.assertIsNotNone(queue.pending)
+        queue.note_uuid("u1")
+        self.assertIsNone(queue.pending)
+        self.assertTrue(queue.snapshot()["owner"])
+        self.assertEqual(queue.snapshot()["pos"], 0)
+
+    def test_restored_queue_gives_up_after_confirm_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "queue.json"
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u1", "name": "One"},
+                       {"uuid": "u2", "name": "Two"}], "end")
+            queue.play_index(0)
+            queue.flush()
+
+            restored = server.Queue(lead_ms=300, path=path)
+            restored.load()
+            self.assertTrue(restored.snapshot()["awaiting_confirm"])
+            restored.awaiting_since = time.time() - restored.CONFIRM_TIMEOUT - 1
+
+            class IdlePlayer:
+                def snapshot(self):
+                    return {"uuid": None, "play_state": 3}
+
+            self.assertFalse(restored.tick(IdlePlayer()))
+            self.assertFalse(restored.snapshot()["owner"])
+            self.assertFalse(restored.snapshot()["awaiting_confirm"])
+            self.assertEqual(restored.snapshot()["pos"], 0)
+
+    def test_arm_confirm_timeout_restarts_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "queue.json"
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u1", "name": "One"}], "end")
+            queue.play_index(0)
+            queue.flush()
+
+            restored = server.Queue(lead_ms=300, path=path)
+            restored.load()
+            restored.awaiting_since = time.time() - restored.CONFIRM_TIMEOUT - 1
+            restored.arm_confirm_timeout()
+
+            class IdlePlayer:
+                def snapshot(self):
+                    return {"uuid": None, "play_state": 3}
+
+            restored.tick(IdlePlayer())
+            self.assertTrue(restored.snapshot()["owner"])
+            self.assertTrue(restored.snapshot()["awaiting_confirm"])
+
+    def test_concurrent_flush_keeps_valid_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "queue.json"
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "base", "name": "Base"}], "end")
+            barrier = threading.Barrier(4)
+            errors = []
+
+            def worker(n):
+                try:
+                    barrier.wait(2)
+                    for i in range(5):
+                        queue.add([{"uuid": "w%d-%d" % (n, i),
+                                    "name": "W"}], "end")
+                        queue.flush()
+                except Exception as e:
+                    errors.append(e)
+
+            threads = [threading.Thread(target=worker, args=(n,))
+                       for n in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(5)
+            self.assertEqual(errors, [])
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["items"]), 21)
+
+
+class HandlerHttpTests(unittest.TestCase):
+    def setUp(self):
+        self.srv = server.make_server(0, "127.0.0.1")
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def post(self, path, data, headers=None):
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d%s" % (self.port, path), data=data,
+            method="POST", headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=3) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8")
+            return e.code, json.loads(body) if body else {}
+
+    def test_post_requires_json_content_type(self):
+        code, body = self.post("/api/queue", b'{"action":"bogus"}',
+                               {"Content-Type": "text/plain"})
+        self.assertEqual(code, 415)
+        self.assertIn("error", body)
+
+    def test_post_rejects_foreign_origin(self):
+        code, _ = self.post(
+            "/api/queue", b'{"action":"bogus"}',
+            {"Content-Type": "application/json",
+             "Origin": "http://evil.example"})
+        self.assertEqual(code, 403)
+
+    def test_invalid_json_body_returns_400(self):
+        for data in (b"{broken", b"[]"):
+            code, body = self.post("/api/queue", data,
+                                   {"Content-Type": "application/json"})
+            self.assertEqual(code, 400)
+            self.assertIn("error", body)
+
+    def test_bad_queue_play_index_returns_400(self):
+        code, body = self.post(
+            "/api/queue", b'{"action":"play","index":-1}',
+            {"Content-Type": "application/json",
+             "Origin": "http://127.0.0.1:%d" % self.port})
+        self.assertEqual(code, 400)
+        self.assertIn("error", body)
+
+    def test_add_random_without_uri_uses_whole_library(self):
+        queue = server.Queue(lead_ms=300)
+        seen = []
+
+        def fake_items(uri):
+            seen.append(uri)
+            if not uri:
+                raise ValueError("нужен uri")
+            return [{"uri": uri, "uuid": "u1", "name": "One"},
+                    {"uri": uri, "uuid": "u2", "name": "Two"}]
+
+        with mock.patch.object(server, "QUEUE", queue), \
+                mock.patch.object(server, "queue_items_from_uri", fake_items):
+            code, body = self.post(
+                "/api/queue", b'{"action":"add_random"}',
+                {"Content-Type": "application/json",
+                 "Origin": "http://127.0.0.1:%d" % self.port})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["added"], 2)
+        self.assertEqual(seen, [server.URI_ALL_SONGS])
+        self.assertTrue(queue.shuffle)
+        self.assertEqual(queue.snapshot()["count"], 2)
 
 
 if __name__ == "__main__":

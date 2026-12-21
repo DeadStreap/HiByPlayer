@@ -147,6 +147,7 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 }
 .status.on .dot { background: #30d158; opacity: 1; box-shadow: 0 0 6px rgba(48,209,88,.7); }
 .status.busy .dot { background: var(--accent); opacity: 1; animation: pulse 1.1s ease infinite; }
+.status.off .dot { background: var(--danger); opacity: 1; }
 @keyframes pulse { 50% { opacity: .25; } }
 .status .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -203,6 +204,7 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
   background: var(--bg); font-size: 15px;
 }
 .connect input:focus { outline: none; border-color: var(--accent); }
+.connect input:disabled { opacity: .6; cursor: default; }
 .btn {
   padding: 10px 18px; border-radius: 999px;
   background: var(--accent); color: #fff; font-weight: 600; font-size: 14px;
@@ -222,6 +224,8 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
   transition: background .12s; text-align: left;
 }
 .found button:hover { background: var(--active); }
+.found button:disabled { opacity: .5; cursor: default; }
+.found button:disabled:hover { background: var(--hover); }
 .found .fname { font-weight: 600; font-size: 14px; }
 .found .fhost { font-size: 13px; color: var(--text2); font-variant-numeric: tabular-nums; }
 .hint { margin: 14px 2px 0; font-size: 13px; color: var(--text2); }
@@ -324,7 +328,18 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .qrow.current .qmain .idx { color: var(--accent); }
 .qdrag { flex: none; padding: 0 0 0 9px; color: var(--text2); opacity: 0;
          font-size: 13px; letter-spacing: -2px; cursor: grab; user-select: none; }
+.qdrag[hidden] { display: none; }
 .qrow:hover .qdrag { opacity: .75; }
+.qmoves { flex: none; display: flex; align-items: center; gap: 1px; opacity: 0;
+           transition: opacity .12s; }
+.qrow:hover .qmoves, .qmoves:focus-within { opacity: 1; }
+.qmove { width: 26px; height: 34px; border-radius: 7px; display: grid; place-items: center;
+         color: var(--text2); transition: background .12s, color .12s; }
+.qmove:hover:not(:disabled), .qmove:focus-visible { background: var(--active); color: var(--text); }
+.qmove svg { width: 14px; height: 14px; fill: currentColor; }
+.qmove.up svg { transform: rotate(-90deg); }
+.qmove.down svg { transform: rotate(90deg); }
+.qmove:disabled { opacity: .25; cursor: default; }
 .qremove { flex: none; width: 34px; height: 34px; margin-right: 10px; border-radius: 50%;
            display: grid; place-items: center; color: var(--text2); opacity: 0;
            transition: opacity .12s, background .12s, color .12s; }
@@ -345,7 +360,8 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
   text-align: left; font-size: 14px; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis;
 }
-.ctxmenu button:hover { background: var(--hover); }
+.ctxmenu button:hover, .ctxmenu button:focus-visible { background: var(--hover); }
+.ctxmenu button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .ctxmenu button.danger { color: var(--danger); }
 .ctxmenu .ctx-sep { height: 1px; margin: 5px 4px; background: var(--hair); }
 
@@ -556,6 +572,7 @@ input[type="range"]::-moz-range-thumb {
   .topbar .st .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text2); opacity: .5; }
   .topbar .st.on .dot { background: #30d158; opacity: 1; }
   .topbar .st.busy .dot { background: var(--accent); opacity: 1; animation: pulse 1.1s ease infinite; }
+  .topbar .st.off .dot { background: var(--danger); opacity: 1; }
   .topbar .menu { width: 38px; height: 38px; border-radius: 9px; display: grid; place-items: center; }
   .topbar .menu svg { width: 20px; height: 20px; fill: currentColor; }
   .content { padding: 18px 16px 110px; }
@@ -639,10 +656,10 @@ input[type="range"]::-moz-range-thumb {
       <span class="mark"><svg><use href="#i-note"/></svg></span>
       <b>HiByPlayer</b>
     </div>
-    <div class="status" id="status"><span class="dot"></span><span class="name" id="status-name">Не подключено</span></div>
+    <div class="status" id="status" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span class="name" id="status-name">Не подключено</span></div>
     <div class="searchbox">
       <svg aria-hidden="true"><use href="#i-search"/></svg>
-      <input id="search" type="search" placeholder="Поиск" autocomplete="off">
+      <input id="search" type="search" placeholder="Поиск" autocomplete="off" aria-label="Поиск по медиатеке">
     </div>
     <nav class="nav" id="nav" aria-label="Медиатека"></nav>
     <div class="side-foot">Управляйте плеером по Wi-Fi.<br>Звук: R1 → аux → аудиокарта.</div>
@@ -651,9 +668,9 @@ input[type="range"]::-moz-range-thumb {
 
   <div class="main-col" style="flex:1; min-width:0; display:flex; flex-direction:column;">
     <header class="topbar">
-      <button class="menu" id="btn-menu" aria-label="Меню"><svg><use href="#i-menu"/></svg></button>
+      <button class="menu" id="btn-menu" aria-label="Меню" aria-controls="sidebar" aria-expanded="false"><svg aria-hidden="true"><use href="#i-menu"/></svg></button>
       <b>HiByPlayer</b>
-      <span class="st" id="status2"><span class="dot"></span></span>
+      <span class="st" id="status2" title="Не подключено" aria-hidden="true"><span class="dot"></span></span>
     </header>
 
     <main class="content">
@@ -704,7 +721,7 @@ input[type="range"]::-moz-range-thumb {
   <div class="line" id="np-line"></div>
   <div class="np-left">
     <button class="np-cover" id="np-cover" aria-label="Открыть плеер">♪</button>
-    <div class="np-titles" id="np-titles">
+    <div class="np-titles" id="np-titles" role="button" tabindex="0" aria-label="Открыть плеер">
       <b id="np-title">Ничего не играет</b>
       <span id="np-artist"></span>
     </div>
@@ -732,8 +749,8 @@ input[type="range"]::-moz-range-thumb {
 </footer>
 
 <!-- полноэкранный плеер -->
-<div class="overlay" id="overlay" hidden>
-  <div class="ov-bg" id="ov-bg"></div>
+<div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-label="Плеер" aria-hidden="true" hidden>
+  <div class="ov-bg" id="ov-bg" aria-hidden="true"></div>
   <button class="iconbtn ov-close" id="btn-close" aria-label="Закрыть"><svg><use href="#i-chevron"/></svg></button>
   <div class="ov-body">
     <button type="button" class="ov-cover" id="ov-cover" aria-label="Обложка">♪</button>
@@ -801,8 +818,9 @@ let activeNav = 1;
 let searchKind = "songs";
 let lastPlayError = null;
 let favSet = new Set();        // uuid треков в «Избранном» плеера
-let favAt = 0, favBusy = false;
+let favAt = 0, favBusy = false, favGen = 0, favRefreshTimer = 0;
 let queueSig = "";             // подпись для перерисовки страницы очереди
+let bridgeUp = true;           // есть ли связь с локальным мостом (SSE)
 
 /* ======================================================= API */
 async function api(path, body) {
@@ -877,6 +895,7 @@ function artistFromUri(uri) {
   return m ? m[1] : "";
 }
 let coverObserver = null, coverQueue = [], coverActive = 0, coverRev = 0;
+let coverRefreshTimer = 0;
 const coverImgs = new Set();
 function initCoverObserver() {
   if (coverObserver || typeof IntersectionObserver !== "function") return;
@@ -917,6 +936,8 @@ function applyCover(img) {
 function queueCover(img) {
   if (!img._coverSources || !img._coverSources.length) return;
   img._coverToken = (img._coverToken || 0) + 1;
+  /* не копим дубли одной картинки в очереди — заменяем старое задание */
+  if (coverQueue.length) coverQueue = coverQueue.filter((job) => job.img !== img);
   coverQueue.push({ img, token: img._coverToken });
   pumpCovers();
 }
@@ -953,11 +974,8 @@ function pumpCovers() {
     next();
   }
 }
-function refreshCovers() {
-  /* Пришла новая обложка с плеера (или сменился трек): она могла обновить
-     и обложку трека, и обложку альбома — перезапрашиваем все картинки с
-     новой версией URL. */
-  coverRev++;
+function scanCovers() {
+  coverRefreshTimer = 0;
   const vh = innerHeight, vw = innerWidth;
   for (const img of Array.from(coverImgs)) {
     if (!img.isConnected) {
@@ -975,10 +993,34 @@ function refreshCovers() {
       coverObserver.observe(img);
     }
   }
-  coverQueue = coverQueue.filter((job) => job.token === job.img._coverToken);
+  coverQueue = coverQueue.filter((job) => job.img.isConnected &&
+    coverImgs.has(job.img) && job.token === job.img._coverToken);
+}
+function refreshCovers() {
+  /* Пришла новая обложка с плеера (или сменился трек): она могла обновить
+     и обложку трека, и обложку альбома — перезапрашиваем все картинки с
+     новой версией URL. Серия сигналов подряд сворачивается в один перезапрос. */
+  coverRev++;
+  if (coverRefreshTimer) return;
+  coverRefreshTimer = setTimeout(scanCovers, 120);
 }
 
 /* ======================================================= состояние */
+function paintStatus(linked, connecting) {
+  const cls = bridgeUp ? (linked ? " on" : connecting ? " busy" : "") : " off";
+  const st = $("status"), st2 = $("status2"), nameEl = $("status-name");
+  if (st.className !== "status" + cls) st.className = "status" + cls;
+  if (st2.className !== "st" + cls) st2.className = "st" + cls;
+  const d = S.device || {};
+  const name = linked ? (deviceName(d) || S.host)
+                      : connecting ? "Подключение к " + S.host + "…" : "Не подключено";
+  const shown = bridgeUp ? name : "Нет связи с приложением";
+  if (nameEl.textContent !== shown) nameEl.textContent = shown;   // не дёргаем live-region зря
+  const tip = bridgeUp ? "" : "Связь с локальным мостом потеряна — переподключаюсь…";
+  if (st.title !== tip) st.title = tip;
+  const tip2 = bridgeUp ? name : "Нет связи с приложением";
+  if (st2.title !== tip2) st2.title = tip2;
+}
 function render(s) {
   const prev = S;
   /* /api/state присылает очередь без списка треков; если версия та же,
@@ -989,19 +1031,14 @@ function render(s) {
   }
   S = s;
   const linked = !!s.connected;
-  $("status").className = "status" + (linked ? " on" : s.connecting ? " busy" : "");
-  $("status2").className = "st" + (linked ? " on" : s.connecting ? " busy" : "");
-  const d = s.device || {};
-  const name = linked ? (deviceName(d) || s.host)
-                      : s.connecting ? "Подключение к " + s.host + "…" : "Не подключено";
-  $("status-name").textContent = name;
-  $("conn-err").textContent = !linked && s.error ? errText(s.error) : "";
+  paintStatus(linked, !!s.connecting);
+  $("conn-err").textContent = !linked && !s.connecting && s.error ? errText(s.error) : "";
   $("connect-view").hidden = linked;
   $("library-view").hidden = !linked;
   if (s.host && !$("host").value) $("host").value = s.host;
   if (linked && !prev.connected) { catalog = null; catalogPromise = null; }
   if (linked && !prev.connected && !stack.length) openNav(activeNav);
-  if (!linked) { favSet = new Set(); favAt = 0; }
+  if (!linked) { favSet = new Set(); favAt = 0; favGen++; }
 
   const m = s.meta || {};
   const title = m.title || (linked ? "Ничего не играет" : "Не подключено");
@@ -1044,6 +1081,7 @@ function render(s) {
       ? "Режим очереди: " + mode[0] : "Режим плеера: " + mode[0];
   }
 
+  const d = s.device || {};
   const vmax = d.max_volume || 100;
   for (const id of ["vol", "ov-vol"]) {
     const v = $(id);
@@ -1063,10 +1101,12 @@ function render(s) {
   if (coverChanged ||
       (m.album || "") !== ((prev.meta || {}).album || "") ||
       (m.title || "") !== ((prev.meta || {}).title || "")) updateCover();
-  if (s.play_error && s.play_error !== lastPlayError && lastPlayError !== null) {
+  if (s.uuid !== prev.uuid || linked !== prev.connected) lastPlayError = null;
+  if (s.play_error == null || s.play_error === "") lastPlayError = null;
+  else if (linked && s.play_error !== lastPlayError) {
+    lastPlayError = s.play_error;
     toast("Ошибка воспроизведения (код " + s.play_error + ")");
   }
-  lastPlayError = s.play_error;
 
   const fmtBadge = formatBadge(m);
   $("ov-format").textContent = fmtBadge;
@@ -1087,6 +1127,7 @@ function render(s) {
   }
   updateFavButton();
   if (linked && (!prev.connected || s.uuid !== prev.uuid)) loadFavourites();
+  updateScan();
   tick();
 }
 
@@ -1174,12 +1215,35 @@ function tick() {
 setInterval(tick, 250);
 
 /* ======================================================= события моста */
+function resyncState() {
+  fetch("/api/state").then(r => r.json()).then(render).catch(() => {});
+  if (S.connected) refreshQueue();
+}
 function listen() {
   const es = new EventSource("/api/events");
-  es.addEventListener("state", (e) => render(JSON.parse(e.data)));
-  es.onerror = () => { $("status").className = "status"; };
+  es.addEventListener("state", (e) => {
+    let s;
+    try { s = JSON.parse(e.data); } catch { return; }
+    render(s);
+  });
+  es.onopen = () => {
+    const wasDown = !bridgeUp;
+    bridgeUp = true;
+    paintStatus(!!S.connected, !!S.connecting);
+    updateScan();
+    if (wasDown) {
+      toast("Связь с приложением восстановлена");
+      resyncState();
+    }
+  };
+  es.onerror = () => {
+    if (!bridgeUp) return;
+    bridgeUp = false;
+    stopScan();
+    paintStatus(!!S.connected, !!S.connecting);
+  };
 }
-fetch("/api/state").then(r => r.json()).then(render).catch(() => {});
+resyncState();
 
 /* ======================================================= управление */
 $("btn-play").onclick = $("ov-play").onclick = () => control("toggle");
@@ -1221,15 +1285,56 @@ function bindVol(id) {
 }
 bindVol("vol"); bindVol("ov-vol");
 
+function isTypingTarget(t) {
+  if (!t || !t.tagName) return false;
+  if (t.isContentEditable) return true;
+  return /^(INPUT|TEXTAREA|SELECT|OPTION)$/.test(t.tagName);
+}
+function isButtonTarget(t) {
+  if (!t || typeof t.closest !== "function") return false;
+  return !!t.closest('button, a[href], [role="button"], [role="menuitem"], summary');
+}
+function isArrowControl(t) {
+  if (isTypingTarget(t)) return true;
+  if (!t || typeof t.closest !== "function") return false;
+  return !!t.closest('[role="slider"], [role="menu"], [role="menuitem"], ' +
+    '[role="listbox"], [role="option"], [role="tablist"], [role="tab"], [contenteditable="true"]');
+}
 document.addEventListener("keydown", (e) => {
-  if (/INPUT|TEXTAREA/.test(e.target.tagName)) return;
-  const key = e.code || (e.key === " " ? "Space" : e.key);
-  if (key === "Space") { e.preventDefault(); control("toggle"); }
-  else if (key === "ArrowRight" && (S.meta || {}).duration) control("seek", Math.min(+S.meta.duration, (S.progress || 0) + 10000));
-  else if (key === "ArrowLeft" && (S.meta || {}).duration) control("seek", Math.max(0, (S.progress || 0) - 10000));
-  else if (key === "ArrowUp") { e.preventDefault(); control("volume", Math.min((S.device || {}).max_volume || 100, (S.volume || 0) + 2)); }
-  else if (key === "ArrowDown") { e.preventDefault(); control("volume", Math.max(0, (S.volume || 0) - 2)); }
-  else if (key === "Escape") setOverlay(false);
+  if (e.defaultPrevented || e.isComposing) return;
+  const keyName = e.key || "";
+  const key = e.code || (keyName === " " ? "Space" : keyName);
+  if (keyName === "Escape" || key === "Escape") {
+    if (ctxEl) { e.preventDefault(); closeContextMenu(true); return; }
+    if ($("sidebar").classList.contains("open")) {
+      e.preventDefault(); closeSidebar(true); return;
+    }
+    if (!$("overlay").hidden) { e.preventDefault(); setOverlay(false); }
+    return;
+  }
+  if (keyName === "Tab" && !$("overlay").hidden) { trapOverlayFocus(e); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const t = e.target;
+  if (isTypingTarget(t)) return;
+  if (ctxEl) return;                        // меню само обрабатывает свои клавиши
+  if (key === "Space") {
+    if (isButtonTarget(t)) return;          // не мешаем родному клику кнопок/ссылок
+    e.preventDefault(); control("toggle");
+  } else if (key === "ArrowRight" || key === "ArrowLeft" ||
+             key === "ArrowUp" || key === "ArrowDown") {
+    if (isArrowControl(t)) return;
+    if (key === "ArrowRight" || key === "ArrowLeft") {
+      if (!(S.meta || {}).duration) return;
+      e.preventDefault();
+      const delta = key === "ArrowRight" ? 10000 : -10000;
+      control("seek", Math.max(0, Math.min(+S.meta.duration, (S.progress || 0) + delta)));
+    } else {
+      e.preventDefault();
+      const max = (S.device || {}).max_volume || 100;
+      const delta = key === "ArrowUp" ? 2 : -2;
+      control("volume", Math.max(0, Math.min(max, (S.volume || 0) + delta)));
+    }
+  }
 });
 
 /* ---- окно приложения ---- */
@@ -1268,9 +1373,46 @@ for (const grip of document.querySelectorAll(".resize-grip")) {
 }
 
 /* ---- полноэкранный плеер ---- */
+let overlayReturnFocus = null;
+const OVERLAY_FOCUSABLE = 'button:not([disabled]), input:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+function overlayFocusables() {
+  const ov = $("overlay");
+  return Array.from(ov.querySelectorAll(OVERLAY_FOCUSABLE))
+    .filter((el) => !el.hidden && el.getClientRects().length > 0);
+}
 function setOverlay(open) {
-  $("overlay").hidden = !open;
-  document.body.classList.toggle("overlay-open", open);
+  const ov = $("overlay");
+  if (open === !ov.hidden) return;
+  if (open) {
+    overlayReturnFocus = document.activeElement && document.activeElement !== document.body
+      ? document.activeElement : null;
+    ov.hidden = false;
+    ov.setAttribute("aria-hidden", "false");
+    document.body.classList.add("overlay-open");
+    const first = $("btn-close");
+    if (first) first.focus({ preventScroll: true });
+  } else {
+    ov.hidden = true;
+    ov.setAttribute("aria-hidden", "true");
+    document.body.classList.remove("overlay-open");
+    const back = overlayReturnFocus;
+    overlayReturnFocus = null;
+    if (back && back.isConnected && typeof back.focus === "function")
+      back.focus({ preventScroll: true });
+  }
+}
+function trapOverlayFocus(e) {
+  const ov = $("overlay");
+  if (ov.hidden) return;
+  const items = overlayFocusables();
+  if (!items.length) { e.preventDefault(); return; }
+  const first = items[0], last = items[items.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey) {
+    if (active === first || !ov.contains(active)) { e.preventDefault(); last.focus(); }
+  } else if (active === last || !ov.contains(active)) {
+    e.preventDefault(); first.focus();
+  }
 }
 function openOverlay() { setOverlay(true); loadFavourites(); }
 
@@ -1289,14 +1431,27 @@ function updateFavButton() {
   }
 }
 async function loadFavourites(force) {
-  if (!S.connected) { favSet = new Set(); favAt = 0; updateFavButton(); return; }
+  if (!S.connected) {
+    favGen++;
+    favSet = new Set(); favAt = 0;
+    updateFavButton();
+    return;
+  }
   if (!force && Date.now() - favAt < 15000) return;
+  const gen = ++favGen;
   try {
     const r = await api("/api/favorites" + (force ? "?refresh=1" : ""));
-    favSet = new Set(r.uuids || []);
-    favAt = Date.now();
+    if (gen !== favGen || !S.connected) return;
+    if (!r.error && Array.isArray(r.uuids)) {
+      favSet = new Set(r.uuids);
+      favAt = Date.now();
+    }
   } catch { /* мост недоступен: EventSource переподключится */ }
-  updateFavButton();
+  if (gen === favGen) updateFavButton();
+}
+function reloadFavouritesView() {
+  const top = stack[stack.length - 1];
+  if (top && top.uri === "1#1@[08]") load(true);
 }
 async function toggleFavouriteUuid(uuid) {
   if (!S.connected || !uuid || favBusy) return;
@@ -1304,17 +1459,24 @@ async function toggleFavouriteUuid(uuid) {
   favBusy = true; updateFavButton();
   try {
     const r = await api("/api/favorite", { uuid, value: want });
+    if (!S.connected) return;
     if (!r.ok) {
       toast(want ? "Плеер не добавил трек в избранное"
                  : "Плеер не убрал трек из избранного");
       return;
     }
-    favSet = new Set(r.uuids || favSet);
+    favGen++;   // локальный результат свежее любого ответа в полёте
+    if (Array.isArray(r.uuids) && r.uuids.length) favSet = new Set(r.uuids);
     if (want) favSet.add(uuid); else favSet.delete(uuid);
     favAt = Date.now();
     toast(want ? "Добавлено в избранное" : "Убрано из избранного");
-    if (stack.length && stack[stack.length - 1].uri === "1#1@[08]") load(true);
-    setTimeout(() => loadFavourites(true), 1200);   // плеер сохраняет плейлист чуть позже
+    reloadFavouritesView();
+    clearTimeout(favRefreshTimer);
+    favRefreshTimer = setTimeout(() => {
+      if (!S.connected) return;
+      loadFavourites(true);
+      reloadFavouritesView();   // плеер сохраняет плейлист чуть позже
+    }, 1200);
   } catch (e) {
     toast(e.message);
   } finally {
@@ -1330,7 +1492,7 @@ $("np-fav").onclick = toggleFavourite;
 /* ---- клиентская очередь: R1 получает только play_uuid на конкретный трек ---- */
 const QUEUE_VIEW = "queue";
 function queueState() {
-  return S.queue || { items: null, pos: -1, owner: false, count: 0, version: -1, mode: 1 };
+  return S.queue || { items: null, pos: -1, owner: false, count: 0, version: -1, mode: 1, awaiting_confirm: false };
 }
 function queueMode(q) {
   if (!q) return 1;
@@ -1352,21 +1514,33 @@ function updateQueueNav() {
   b.setAttribute("aria-label", name + (q.owner ? ", играет" : ""));
 }
 function applyQueue(q) {
-  if (!q) return;
+  if (!q) return false;
+  const cur = S.queue;
+  if (cur && cur.version != null && q.version != null && q.version < cur.version)
+    return false;                      // устаревший ответ не затирает свежую очередь
   S.queue = q;
   queueSig = queueSignature(q);
   updateQueueNav();
   const v = stack[stack.length - 1];
   if (v && v.view === QUEUE_VIEW) renderQueueView();
+  return true;
 }
-let queueFetching = false;
+let queueFetching = false, queueFetchAgain = false;
 async function refreshQueue() {
   /* В /api/state очередь компактная (без списка), полный список берём здесь. */
-  if (!S.connected || queueFetching) return;
+  if (!S.connected) return;
+  if (queueFetching) { queueFetchAgain = true; return; }
   queueFetching = true;
   try {
-    const r = await api("/api/queue");
-    if (r.queue) applyQueue(r.queue);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      queueFetchAgain = false;
+      const r = await api("/api/queue");
+      if (!S.connected) break;
+      /* Пока шёл запрос, версия могла уйти вперёд: устаревший ответ
+         отбрасываем и перезапрашиваем, чтобы не откатить страницу назад. */
+      const stale = r.queue ? !applyQueue(r.queue) : false;
+      if (!queueFetchAgain && !stale) break;
+    }
   } catch (e) {
     /* не критично: попробуем при следующем изменении состояния */
   } finally {
@@ -1378,9 +1552,12 @@ async function queueApi(body) {
   if (r.queue) applyQueue(r.queue);
   return r;
 }
+let queueAddBusy = false, queueAddListBusy = false;
 async function queueAdd(items, position) {
+  if (queueAddBusy) return;
   const list = (items || []).filter((item) => item && item.uuid);
   if (!list.length) return;
+  queueAddBusy = true;
   try {
     const r = await queueApi({ action: "add", items: list, position });
     if (!r.ok) return toast("Не удалось добавить в очередь");
@@ -1394,9 +1571,11 @@ async function queueAdd(items, position) {
       toast("В очередь: " + list.length + " " + plural(list.length, "трек", "трека", "треков"));
     }
   } catch (e) { toast(e.message); }
+  finally { queueAddBusy = false; }
 }
 async function queueAddList(uri, position) {
-  if (!uri) return;
+  if (!uri || queueAddListBusy) return;
+  queueAddListBusy = true;
   try {
     toast("Добавляю в очередь…");
     const r = await queueApi({ action: "add_list", uri, position });
@@ -1406,6 +1585,7 @@ async function queueAddList(uri, position) {
       ? (active ? "Добавлено следующими" : "Добавлено в очередь (следующими)")
       : "Добавлено в очередь");
   } catch (e) { toast(e.message); }
+  finally { queueAddListBusy = false; }
 }
 let queueRandomBusy = false;
 async function queueRandom() {
@@ -1438,9 +1618,20 @@ async function queueClear() {
 async function queueMove(id, to) {
   try {
     const r = await queueApi({ action: "move", id, to });
-    if (!r.ok && r.error) toast(r.error);
-  }
-  catch (e) { toast(e.message); }
+    if (!r.ok) { if (r.error) toast(r.error); return false; }
+    return true;
+  } catch (e) { toast(e.message); return false; }
+}
+async function moveQueueItem(id, to, dir) {
+  if (!(await queueMove(id, to))) return;
+  /* после перерисовки возвращаем фокус на ту же кнопку перемещения */
+  const li = Array.from($("rows").children)
+    .find((el) => el.dataset && el.dataset.id === String(id));
+  if (!li) return;
+  const first = dir < 0 ? ".qmove.up:not(:disabled)" : ".qmove.down:not(:disabled)";
+  const other = dir < 0 ? ".qmove.down:not(:disabled)" : ".qmove.up:not(:disabled)";
+  const target = li.querySelector(first) || li.querySelector(other) || li.querySelector(".qmain");
+  if (target) target.focus();
 }
 function catalogQueueItem(track, album) {
   const al = album || catalogAlbum(track.album_key);
@@ -1454,43 +1645,80 @@ function catalogQueueItems(tracks, album) {
 }
 
 /* контекстное меню */
-let ctxEl = null;
-function closeContextMenu() {
-  if (!ctxEl) return;
-  ctxEl.remove();
-  ctxEl = null;
+let ctxEl = null, ctxReturnFocus = null;
+function ctxMenuItems(menu) {
+  return Array.from(menu.querySelectorAll('button[role="menuitem"]:not([disabled])'));
 }
-function showContextMenu(x, y, entries) {
-  closeContextMenu();
+function closeContextMenu(restoreFocus) {
+  if (!ctxEl) return;
+  const menu = ctxEl, back = ctxReturnFocus;
+  ctxEl = null; ctxReturnFocus = null;
+  menu.remove();
+  if (restoreFocus && back && back.isConnected && typeof back.focus === "function")
+    back.focus({ preventScroll: true });
+}
+function showContextMenu(x, y, entries, opener) {
+  closeContextMenu(false);
   const menu = document.createElement("div");
   menu.className = "ctxmenu";
   menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", "Действия");
   for (const entry of entries || []) {
     if (entry.sep) {
       const sep = document.createElement("div");
       sep.className = "ctx-sep";
+      sep.setAttribute("role", "separator");
       menu.append(sep);
       continue;
     }
     const b = document.createElement("button");
     b.type = "button";
     b.setAttribute("role", "menuitem");
+    b.tabIndex = -1;
     if (entry.danger) b.className = "danger";
     b.textContent = entry.label;
-    b.onclick = (e) => { e.stopPropagation(); closeContextMenu(); entry.action(); };
+    b.onclick = (e) => { e.stopPropagation(); closeContextMenu(true); entry.action(); };
     menu.append(b);
   }
+  if (!menu.querySelector('[role="menuitem"]')) return;
+  const anchor = opener || document.activeElement;
+  if (!(x > 0 || y > 0) && anchor && typeof anchor.getBoundingClientRect === "function") {
+    const r = anchor.getBoundingClientRect();   // меню с клавиатуры (Shift+F10)
+    x = r.left; y = r.bottom + 4;
+  }
+  menu.addEventListener("keydown", (e) => {
+    const items = ctxMenuItems(menu);
+    const idx = items.indexOf(document.activeElement);
+    const key = e.key;
+    if (key === "Escape") {
+      e.preventDefault(); e.stopPropagation(); closeContextMenu(true);
+    } else if (key === "ArrowDown" || key === "ArrowUp" || key === "Home" || key === "End") {
+      e.preventDefault(); e.stopPropagation();
+      if (!items.length) return;
+      let next;
+      if (key === "Home") next = 0;
+      else if (key === "End") next = items.length - 1;
+      else if (key === "ArrowDown") next = (idx + 1 + items.length) % items.length;
+      else next = (idx - 1 + items.length) % items.length;
+      items[next].focus();
+    } else if (key === "Tab") {
+      closeContextMenu(false);                  // отдаём Tab обычной навигации
+    }
+  });
   document.body.append(menu);
   const box = menu.getBoundingClientRect();
   menu.style.left = Math.max(6, Math.min(x, innerWidth - box.width - 8)) + "px";
   menu.style.top = Math.max(6, Math.min(y, innerHeight - box.height - 8)) + "px";
   ctxEl = menu;
+  ctxReturnFocus = anchor && anchor !== menu ? anchor : null;
+  const items = ctxMenuItems(menu);
+  if (items.length) items[0].focus({ preventScroll: true });
 }
 document.addEventListener("pointerdown", (e) => {
-  if (ctxEl && !ctxEl.contains(e.target)) closeContextMenu();
+  if (ctxEl && !ctxEl.contains(e.target)) closeContextMenu(false);
 });
-window.addEventListener("resize", closeContextMenu);
-document.addEventListener("scroll", closeContextMenu, true);
+window.addEventListener("resize", () => closeContextMenu(false));
+document.addEventListener("scroll", () => closeContextMenu(false), true);
 
 function trackQueueItem(body) {
   return { uri: body.uri || "", uuid: body.uuid || "",
@@ -1514,7 +1742,7 @@ function showTrackMenu(e, body) {
       action: () => toggleFavouriteUuid(body.uuid),
     });
   }
-  showContextMenu(e.clientX, e.clientY, entries);
+  showContextMenu(e.clientX, e.clientY, entries, e.currentTarget || document.activeElement);
 }
 function showQueueItemMenu(e, item, index) {
   e.preventDefault();
@@ -1524,22 +1752,26 @@ function showQueueItemMenu(e, item, index) {
     { label: "Убрать из очереди", action: () => queueRemove(item.id), danger: true },
     { sep: true },
     { label: "Очистить очередь", action: queueClear, danger: true },
-  ]);
+  ], e.currentTarget || document.activeElement);
 }
 
 function queueRow(item, index, q) {
   const li = document.createElement("li");
   li.className = "qitem";
+  li.dataset.id = String(item.id);
   li.draggable = !q.shuffle;
   const current = q.owner && index === q.pos;
   const row = document.createElement("div");
   row.className = "qrow" + (current ? " current" : "");
 
+  /* ручка drag&drop — только визуальная подсказка; клавиатурная
+     альтернатива — кнопки ↑/↓ ниже */
   const grip = document.createElement("span");
   grip.className = "qdrag";
   grip.setAttribute("aria-hidden", "true");
   grip.textContent = "⋮⋮";
-  if (q.shuffle) grip.title = "В режиме «Вперемешку» порядок задаёт случай";
+  if (q.shuffle) grip.hidden = true;
+  else grip.title = "Перетащите, чтобы изменить порядок";
 
   const main = document.createElement("button");
   main.type = "button";
@@ -1575,8 +1807,30 @@ function queueRow(item, index, q) {
   del.className = "qremove";
   del.title = "Убрать из очереди";
   del.setAttribute("aria-label", "Убрать «" + (item.name || "трек") + "» из очереди");
-  del.innerHTML = '<svg><use href="#i-close"/></svg>';
+  del.innerHTML = '<svg aria-hidden="true"><use href="#i-close"/></svg>';
   del.onclick = (e) => { e.stopPropagation(); queueRemove(item.id); };
+
+  let moves = null;
+  if (!q.shuffle) {
+    moves = document.createElement("span");
+    moves.className = "qmoves";
+    const makeMove = (dir) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "qmove " + (dir < 0 ? "up" : "down");
+      b.title = dir < 0 ? "Переместить выше" : "Переместить ниже";
+      b.setAttribute("aria-label", "Переместить «" + (item.name || "трек") + "» " +
+        (dir < 0 ? "выше" : "ниже"));
+      b.disabled = dir < 0 ? index <= 0 : index >= q.count - 1;
+      b.innerHTML = '<svg aria-hidden="true"><use href="#i-chevron"/></svg>';
+      b.onclick = (e) => {
+        e.stopPropagation();
+        moveQueueItem(item.id, index + dir, dir);
+      };
+      return b;
+    };
+    moves.append(makeMove(-1), makeMove(1));
+  }
 
   li.addEventListener("dragstart", (e) => {
     if (q.shuffle) { e.preventDefault(); return; }
@@ -1598,7 +1852,9 @@ function queueRow(item, index, q) {
     if (id) queueMove(id, index);
   });
 
-  row.append(grip, main, del);
+  row.append(grip, main);
+  if (moves) row.append(moves);
+  row.append(del);
   li.append(row);
   return li;
 }
@@ -1628,7 +1884,8 @@ function renderQueueView(opts) {
   $("view-title").textContent = "Очередь";
   $("view-count").textContent = q.count
     ? q.count + " " + plural(q.count, "трек", "трека", "треков") +
-      (q.owner ? " · очередь играет · " + qMode[0] : " · не играет")
+      (q.awaiting_confirm ? " · ждёт подтверждения"
+        : q.owner ? " · очередь играет · " + qMode[0] : " · не играет")
     : "";
   const acts = $("view-actions");
   acts.replaceChildren();
@@ -1637,7 +1894,7 @@ function renderQueueView(opts) {
     rnd.disabled = !S.connected;
     acts.append(rnd);
   }
-  if (q.count && !q.owner && q.pos >= 0) {
+  if (q.count && (!q.owner || q.awaiting_confirm) && q.pos >= 0) {
     // Очередь восстановлена после перезапуска, но R1 играет другое:
     // продолжаем со следующего трека сохранённого курсора (по кругу).
     const resume = actBtn("Продолжить", () => queuePlay((q.pos + 1) % q.count));
@@ -1682,6 +1939,13 @@ function renderQueueView(opts) {
 $("btn-expand").onclick = openOverlay;
 $("np-cover").onclick = openOverlay;
 $("np-titles").onclick = openOverlay;
+$("np-titles").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    if (e.target !== e.currentTarget) return;
+    e.preventDefault();
+    openOverlay();
+  }
+});
 $("btn-close").onclick = () => setOverlay(false);
 $("ov-title").onclick = openTrackTarget;
 $("ov-artist").onclick = openTrackArtist;
@@ -1727,35 +1991,110 @@ $("ov-cover").onclick = refreshPlayCover;
 $("overlay").addEventListener("click", (e) => { if (e.target === $("overlay")) setOverlay(false); });
 
 /* ---- подключение ---- */
+let connectBusy = false;
+function setConnectBusy(busy) {
+  connectBusy = busy;
+  const form = $("connect-form");
+  form.classList.toggle("busy", busy);
+  form.setAttribute("aria-busy", busy ? "true" : "false");
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) { btn.disabled = busy; btn.textContent = busy ? "Подключаю…" : "Подключить"; }
+  $("host").disabled = busy;
+  for (const b of $("found").querySelectorAll("button")) b.disabled = busy;
+}
+async function connectHost(host) {
+  host = (host || "").trim();
+  if (!host || connectBusy) return;
+  $("conn-err").textContent = "";
+  setConnectBusy(true);
+  try {
+    await api("/api/connect", { host });
+  } catch (e) {
+    /* подробности подключения приходят в состоянии; ошибки ввода показываем сразу */
+    const msg = (e && e.message) || "";
+    if (msg && !/^HTTP \d+$/.test(msg)) $("conn-err").textContent = errText(msg);
+  } finally {
+    setConnectBusy(false);
+  }
+}
 $("connect-form").addEventListener("submit", (e) => {
   e.preventDefault();
-  const host = $("host").value.trim();
-  if (host) {
-    $("conn-err").textContent = "";
-    api("/api/connect", { host }).catch(() => {});   // ошибка придёт в состоянии
-  }
+  connectHost($("host").value);
 });
-async function scan() {
-  if (S.connected) return;
-  try {
-    const { devices, errors } = await api("/api/devices");
+
+let scanSeq = 0, scanBusy = false, scanTimer = 0, scanListKey = null, scanHintKey = null;
+function canScan() {
+  return bridgeUp && !document.hidden && !S.connected && !S.connecting;
+}
+function stopScan() {
+  clearTimeout(scanTimer);
+  scanTimer = 0;
+  scanSeq++;
+  scanBusy = false;
+}
+function renderFoundDevices(devices, errors) {
+  const key = devices.map((d) => (d.host || "") + "\u0001" + (d.name || "")).join("\n");
+  if (key !== scanListKey) {
+    scanListKey = key;
     const ul = $("found");
+    const active = document.activeElement;
+    const focusedHost = ul.contains(active) && active.dataset
+      ? active.dataset.host : null;
     ul.replaceChildren();
     for (const dv of devices) {
       const li = document.createElement("li"), b = document.createElement("button");
-      b.innerHTML = '<span class="fname"></span><span class="fhost"></span>';
-      b.children[0].textContent = dv.name;
-      b.children[1].textContent = dv.host;
-      b.onclick = () => { $("host").value = dv.host; api("/api/connect", { host: dv.host }).catch(() => {}); };
+      b.type = "button";
+      b.dataset.host = dv.host;
+      b.disabled = connectBusy;
+      const name = document.createElement("span"), host = document.createElement("span");
+      name.className = "fname"; name.textContent = dv.name;
+      host.className = "fhost"; host.textContent = dv.host;
+      b.append(name, host);
+      b.onclick = () => { $("host").value = dv.host; connectHost(dv.host); };
       li.append(b); ul.append(li);
     }
-    $("scan-hint").textContent = devices.length ? "" :
-      errors.length ? "Автообнаружение недоступно здесь - введите адрес плеера вручную."
-                    : "Ищем плееры в сети…";
-  } catch { /* мост недоступен: EventSource переподключится */ }
+    if (focusedHost) {
+      const again = Array.from(ul.querySelectorAll("button"))
+        .find((b) => b.dataset.host === focusedHost);
+      if (again) again.focus();
+    }
+  }
+  const hint = devices.length ? "" :
+    errors.length ? "Автообнаружение недоступно здесь - введите адрес плеера вручную."
+                  : "Ищем плееры в сети…";
+  if (hint !== scanHintKey) {
+    scanHintKey = hint;
+    $("scan-hint").textContent = hint;
+  }
 }
-setInterval(scan, 4000);
-scan();
+async function scan() {
+  if (!canScan() || scanBusy) return;
+  const seq = ++scanSeq;
+  scanBusy = true;
+  clearTimeout(scanTimer); scanTimer = 0;
+  try {
+    const r = await api("/api/devices");
+    if (seq !== scanSeq || !canScan()) return;     // устаревший ответ
+    renderFoundDevices(Array.isArray(r.devices) ? r.devices : [],
+                       Array.isArray(r.errors) ? r.errors : []);
+  } catch {
+    /* мост недоступен: EventSource переподключится */
+  } finally {
+    if (seq === scanSeq) {
+      scanBusy = false;
+      if (canScan()) scanTimer = setTimeout(scan, 4000);
+    }
+  }
+}
+function updateScan() {
+  if (!canScan()) { stopScan(); return; }
+  if (!scanTimer && !scanBusy) scan();
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopScan();
+  else updateScan();
+});
+updateScan();
 
 /* ======================================================= медиатека */
 function buildNav() {
@@ -1974,7 +2313,7 @@ function catalogCard(o) {
         { sep: true },
         { label: "Следующим", action: () => o.onQueue("next") },
         { label: "В конец очереди", action: () => o.onQueue("end") },
-      ]);
+      ], e.currentTarget || document.activeElement);
     };
   }
   return b;
@@ -2321,7 +2660,7 @@ function cardCell(v, it) {
         { label: "Следующим", action: () => queueAddList(queueUri, "next") },
         { label: "В конец очереди", action: () => queueAddList(queueUri, "end") });
     }
-    showContextMenu(e.clientX, e.clientY, entries);
+    showContextMenu(e.clientX, e.clientY, entries, e.currentTarget || document.activeElement);
   };
   return b;
 }
@@ -2475,12 +2814,25 @@ $("seg").addEventListener("click", (e) => {
 });
 
 /* ======================================================= мобильное меню */
-function closeSidebar() { $("sidebar").classList.remove("open"); $("backdrop").classList.remove("show"); }
+function closeSidebar(restoreFocus) {
+  const sb = $("sidebar");
+  if (!sb.classList.contains("open")) return;
+  sb.classList.remove("open");
+  $("backdrop").classList.remove("show");
+  $("btn-menu").setAttribute("aria-expanded", "false");
+  if (restoreFocus) $("btn-menu").focus({ preventScroll: true });
+}
 $("btn-menu").onclick = () => {
-  $("sidebar").classList.toggle("open");
-  $("backdrop").classList.toggle("show");
+  const open = !$("sidebar").classList.contains("open");
+  $("sidebar").classList.toggle("open", open);
+  $("backdrop").classList.toggle("show", open);
+  $("btn-menu").setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) {
+    const first = $("nav").querySelector("button");
+    if (first) first.focus({ preventScroll: true });
+  }
 };
-$("backdrop").onclick = closeSidebar;
+$("backdrop").onclick = () => closeSidebar(false);
 
 /* ======================================================= старт */
 buildNav();
