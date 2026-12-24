@@ -1711,7 +1711,6 @@ class Queue:
         self.detached_uuid = None    # uuid удалённого текущего трека, который ещё доигрывает
         self.played_at = 0.0         # когда очередь сама включала трек
         self.lead_ms = lead_ms
-        self.saved_order = None      # полный порядок id до включения «вперемешку»
         self.path = Path(path) if path else None
         self.dirty = False           # есть несохранённые изменения (см. flush)
         self.awaiting_confirm = False  # после загрузки ждём подтверждения трека
@@ -1721,7 +1720,6 @@ class Queue:
         self._refresh_at = 0.0       # троттлинг фонового запроса статуса из tick
         self.device_locked = False   # R1 удерживается в режиме «подряд»
         self.device_mode = 1         # режим R1, который нужно вернуть при выходе
-        self._legacy_order = False   # старый add_random перемешал список без saved_order
 
     @property
     def shuffle(self):
@@ -1755,16 +1753,10 @@ class Queue:
                     "owner": self.owner,
                     "mode": self.mode,
                     "shuffle": self.mode == 4,
-                    "saved_order": list(self.saved_order) if self.saved_order else None,
                     "device_locked": self.device_locked,
                     "device_mode": self.device_mode,
                     "seq": self.seq,
                 }
-                if not self._legacy_order:
-                    # Маркер формата порядка: новый add_random сразу сохраняет
-                    # исходный порядок, а старую перемешанную медиатеку чиним
-                    # один раз после подключения к плееру.
-                    data["order_version"] = 2
                 self.dirty = False
             try:
                 path = self.path
@@ -1819,27 +1811,6 @@ class Queue:
             mode = 4 if raw.get("shuffle") else 1
         if mode not in self.MODES:
             mode = 1
-        saved = None
-        if items:
-            ids_in_order = [item["id"] for item in items]
-            raw_saved = raw.get("saved_order")
-            candidate = []
-            if isinstance(raw_saved, list):
-                known = set(ids_in_order)
-                for x in raw_saved:
-                    if (isinstance(x, int) and not isinstance(x, bool)
-                            and x in known and x not in candidate):
-                        candidate.append(x)
-                for x in ids_in_order:
-                    if x not in candidate:
-                        candidate.append(x)
-            else:
-                candidate = list(ids_in_order)
-            # В «вперемешку» исходный порядок храним всегда. В обычном
-            # режиме он нужен, только пока сыгранный префикс отличается от
-            # исходного (после выключения shuffle посреди круга).
-            if mode == 4 or candidate != ids_in_order:
-                saved = candidate
         owner = bool(raw.get("owner")) and bool(items) and pos >= 0
         if "device_locked" in raw:
             device_locked = bool(raw.get("device_locked"))
@@ -1853,18 +1824,11 @@ class Queue:
             device_mode = 1
         if device_mode not in self.MODES:
             device_mode = 1
-        legacy = (
-            raw.get("order_version") != 2
-            and len(items) > 1
-            and all(item.get("uri") == URI_ALL_SONGS
-                    and not item.get("album") for item in items)
-        )
         with self.lock:
             self.items = items
             self.pos = pos
             self.owner = owner
             self.mode = mode
-            self.saved_order = saved
             self.seq = max(self.seq, seq)
             self.version = max(_int_or_zero(raw.get("version")), 1) if items else 0
             self.dirty = False
@@ -1873,7 +1837,6 @@ class Queue:
             self.played_at = 0.0
             self.device_locked = device_locked
             self.device_mode = device_mode
-            self._legacy_order = legacy
             self._last_play_state = None
             self._resume_at = 0.0
             # owner=true восстановлен авансом: пока плеер не подтвердит свой
@@ -1882,62 +1845,6 @@ class Queue:
             self.awaiting_confirm = owner and bool(items)
             self.awaiting_since = time.time() if self.awaiting_confirm else 0.0
         return bool(items)
-
-    def needs_order_repair(self):
-        with self.lock:
-            return self._legacy_order
-
-    def repair_order_from_library(self, library_items):
-        """Вернуть канонический порядок старой очереди из «+ Случайные песни».
-
-        Старый add_random перемешивал медиатеку до добавления и не хранил
-        исходный порядок, поэтому «Подряд» оставался случайным. После
-        подключения к плееру один раз сверяем очередь с его списком всех
-        песен: если это та же медиатека, раскладываем её в порядке плеера,
-        сохраняя курсор на играющем треке.
-        """
-        with self.lock:
-            if not self._legacy_order or not self.items:
-                return False
-            rank = {}
-            for index, entry in enumerate(library_items or []):
-                uuid = str((entry or {}).get("uuid") or "").strip()
-                if uuid and uuid not in rank:
-                    rank[uuid] = index
-            if not rank:
-                return False          # плеер не отдал список — попробуем позже
-            known = [item for item in self.items if item.get("uuid") in rank]
-            if len(known) * 10 < len(self.items) * 9:
-                # Это не полная медиатека плеера (или совсем другой список) —
-                # не трогаем пользовательскую очередь и больше не проверяем.
-                self._legacy_order = False
-                return False
-            order_pos = {item["id"]: i for i, item in enumerate(self.items)}
-            canonical = sorted(
-                self.items,
-                key=lambda item: (rank.get(item.get("uuid"), len(rank)),
-                                  order_pos[item["id"]]))
-            canonical_ids = [item["id"] for item in canonical]
-            if self.mode == 4:
-                # Видимый порядок «вперемешку» не меняем, но запоминаем
-                # правильный исходный порядок для выхода в «Подряд».
-                changed = self.saved_order != canonical_ids
-                self.saved_order = canonical_ids
-            else:
-                changed = [item["id"] for item in self.items] != canonical_ids
-                if changed:
-                    current_id = (self.items[self.pos]["id"]
-                                  if 0 <= self.pos < len(self.items) else None)
-                    self.items = canonical
-                    if current_id is not None:
-                        self.pos = next(i for i, item in enumerate(self.items)
-                                        if item["id"] == current_id)
-                    self.saved_order = None
-            self._legacy_order = False
-            if changed:
-                self.version += 1
-            self.dirty = True
-            return changed
 
     def snapshot(self):
         """Компактное состояние для общего /api/state: без списка треков."""
@@ -1985,30 +1892,11 @@ class Queue:
             clean = [item for item in clean if item]
             if not clean:
                 return 0
-            new_ids = [item["id"] for item in clean]
-            if self.mode == 4 and self.saved_order is None:
-                # Инвариант «вперемешку»: исходный порядок храним всегда,
-                # даже если список только что был пуст или восстановлен без него.
-                self.saved_order = [item["id"] for item in self.items]
-            order = list(self.saved_order) if self.saved_order else None
             if position == "next":
                 at = self.pos + 1 if 0 <= self.pos < len(self.items) else 0
-                current_id = (self.items[self.pos]["id"]
-                              if 0 <= self.pos < len(self.items) else None)
                 self.items[at:at] = clean
-                if order is not None:
-                    if current_id in order:
-                        at_order = order.index(current_id) + 1
-                    else:
-                        at_order = 0
-                    order[at_order:at_order] = new_ids
-                    self.saved_order = order
             else:
                 self.items.extend(clean)
-                if order is not None:
-                    order.extend(new_ids)
-                    self.saved_order = order
-            self._drop_saved_if_canonical()
             self._touch()
         return len(clean)
 
@@ -2057,8 +1945,6 @@ class Queue:
 
     def _reshuffle_cycle(self, current_id):
         """Новый круг шаффла: все треки, но не начинаем с только что игравшего."""
-        if self.saved_order is None:
-            self.saved_order = [item["id"] for item in self.items]
         shuffled = list(self.items)
         random.shuffle(shuffled)
         if len(shuffled) > 1 and shuffled[0]["id"] == current_id:
@@ -2074,8 +1960,6 @@ class Queue:
                         if 0 <= old_pos < len(self.items) else None)
             old_id = old_item["id"] if old_item else None
             if old_pos < 0:
-                if self.mode != 4 and self.saved_order:
-                    self._canonicalize()
                 newpos = 0
             elif self.mode == 3 and auto and not self.detached_uuid:
                 newpos = old_pos             # повтор текущего трека
@@ -2084,9 +1968,7 @@ class Queue:
                 if newpos >= len(self.items):
                     if self.mode == 4:
                         self._reshuffle_cycle(old_id)
-                        newpos = 0
-                    else:
-                        newpos = self._wrap_canonical(old_id)
+                    newpos = 0
             from_uuid, from_id = self._pending_origin(old_item)
             item = dict(self.items[newpos])
             self.pos = newpos
@@ -2101,14 +1983,10 @@ class Queue:
             old_pos = self.pos
             old_item = (self.items[old_pos]
                         if 0 <= old_pos < len(self.items) else None)
-            old_id = old_item["id"] if old_item else None
             if self.detached_uuid and old_pos >= 0:
                 newpos = old_pos             # шаг назад от удалённого, но играющего
             elif old_pos <= 0:
-                if self.mode != 4 and self.saved_order:
-                    newpos = self._wrap_canonical(old_id, backwards=True)
-                else:
-                    newpos = len(self.items) - 1
+                newpos = len(self.items) - 1
             else:
                 newpos = old_pos - 1
             from_uuid, from_id = self._pending_origin(old_item)
@@ -2129,9 +2007,6 @@ class Queue:
                     continue
                 removed_uuid = item["uuid"]
                 del self.items[index]
-                if self.saved_order:
-                    self.saved_order = [x for x in self.saved_order
-                                        if x != item_id]
                 if self.pending and self.pending.get("id") == item_id:
                     self.pending = None
                 if index < self.pos:
@@ -2150,9 +2025,6 @@ class Queue:
                     self.pending = None
                     self.detached_uuid = None
                     self.played_at = 0.0
-                    self.saved_order = None
-                else:
-                    self._drop_saved_if_canonical()
                 self._touch()
                 return True
             return False
@@ -2163,8 +2035,6 @@ class Queue:
         except (TypeError, ValueError):
             return False
         with self.lock:
-            if self.mode == 4:
-                return False               # порядок в шаффле не редактируем
             index = next((i for i, item in enumerate(self.items)
                           if item["id"] == item_id), None)
             if index is None or not self.items:
@@ -2175,29 +2045,9 @@ class Queue:
             current = (self.items[self.pos]["id"]
                        if 0 <= self.pos < len(self.items) else None)
             self.items.insert(to, self.items.pop(index))
-            if self.saved_order and item_id in self.saved_order:
-                # Переставляем и в исходном порядке, но не по «сырому» индексу
-                # (в списке до границы круга уже есть перемешанный префикс),
-                # а относительно видимого соседа, перед которым встал трек.
-                self.saved_order.remove(item_id)
-                at_order = None
-                # Ставим трек в исходном порядке рядом с тем же соседом,
-                # что и в видимом списке (следующим, иначе предыдущим).
-                if to + 1 < len(self.items):
-                    neighbor = self.items[to + 1]["id"]
-                    if neighbor in self.saved_order:
-                        at_order = self.saved_order.index(neighbor)
-                elif to > 0:
-                    neighbor = self.items[to - 1]["id"]
-                    if neighbor in self.saved_order:
-                        at_order = self.saved_order.index(neighbor) + 1
-                if at_order is None:
-                    at_order = max(0, min(to, len(self.saved_order)))
-                self.saved_order.insert(at_order, item_id)
             if current is not None:
                 self.pos = next(i for i, item in enumerate(self.items)
                                 if item["id"] == current)
-            self._drop_saved_if_canonical()
             self._touch()
             return True
 
@@ -2207,7 +2057,6 @@ class Queue:
             self.pos = -1
             self.owner = False
             self.mode = 1
-            self.saved_order = None
             self.pending = None
             self.detached_uuid = None
             self.played_at = 0.0
@@ -2267,61 +2116,22 @@ class Queue:
     def _tail_start(self):
         return self.pos + 1 if 0 <= self.pos < len(self.items) else 0
 
-    def _drop_saved_if_canonical(self):
-        """Забыть исходный порядок, когда он уже совпадает с текущим."""
-        if (self.saved_order is not None and self.mode != 4
-                and [item["id"] for item in self.items] == self.saved_order):
-            self.saved_order = None
-
-    def _canonicalize(self):
-        """Разложить весь список в исходном порядке (начало нового круга)."""
-        if not self.saved_order:
-            return
-        rank = {item_id: i for i, item_id in enumerate(self.saved_order)}
-        self.items.sort(key=lambda item: rank.get(item["id"], len(rank)))
-        self.saved_order = None
-
-    def _wrap_canonical(self, old_id, backwards=False):
-        """Курсор на границе круга: вернуть исходный порядок списка."""
-        if self.saved_order:
-            self._canonicalize()
-            if backwards:
-                newpos = len(self.items) - 1
-                if len(self.items) > 1 and self.items[newpos]["id"] == old_id:
-                    newpos -= 1
-                return newpos
-            newpos = 0
-            if len(self.items) > 1 and self.items[newpos]["id"] == old_id:
-                newpos = 1
-            return newpos
-        return len(self.items) - 1 if backwards else 0
-
     def _shuffle_tail(self, keep_first=False):
-        if self.saved_order is None:
-            self.saved_order = [item["id"] for item in self.items]
+        """Перемешать предстоящие треки (текущий и история остаются на месте)."""
         start = self._tail_start()
         if keep_first and start < len(self.items):
             start += 1
         tail = self.items[start:]
-        random.shuffle(tail)
+        if len(tail) > 1:
+            before = [item["id"] for item in tail]
+            random.shuffle(tail)
+            if [item["id"] for item in tail] == before:
+                tail.append(tail.pop(0))    # порядок должен заметно измениться
         self.items[start:] = tail
         self.mode = 4
 
-    def _restore_tail(self):
-        if self.saved_order:
-            rank = {item_id: i
-                    for i, item_id in enumerate(self.saved_order)}
-            start = self._tail_start()
-            tail = self.items[start:]
-            tail.sort(key=lambda item: rank.get(item["id"], len(rank)))
-            self.items[start:] = tail
-            # Если сыгранный префикс остался в порядке шаффла, исходный
-            # порядок сохраняем до границы круга — тогда новый круг снова
-            # пойдёт по порядку, а не по перемешанному списку.
-            self._drop_saved_if_canonical()
-
     def reshuffle_pending(self):
-        """Перемешать предстоящие треки, сохранив исходный порядок для «Подряд»."""
+        """Перемешать предстоящие треки (текущий и история остаются на месте)."""
         with self.lock:
             if not self.items:
                 return False
@@ -2330,11 +2140,11 @@ class Queue:
             return True
 
     def set_shuffle(self, on, keep_first=False):
-        """Включить/выключить «вперемешку», не трогая историю и текущий трек.
+        """Включить/выключить «вперемешку».
 
-        При выключении предстоящие треки возвращаются в прежнем порядке;
-        уже сыгранные и текущий остаются на месте, поэтому при переключении
-        режимов ничего не пропадает и не повторяется.
+        Включение перемешивает только предстоящие треки; уже сыгранные и
+        текущий остаются на месте. Выключение просто продолжает играть в
+        текущем порядке списка — никакого возврата к «исходному» порядку нет.
         """
         on = bool(on)
         with self.lock:
@@ -2346,7 +2156,6 @@ class Queue:
                 if self.mode != 4:
                     return False
                 self.mode = 1
-                self._restore_tail()
             self._touch()
             return True
 
@@ -2363,11 +2172,7 @@ class Queue:
                 return self.set_shuffle(True)
             if value == self.mode:
                 return False
-            if self.mode == 4:
-                self.mode = value
-                self._restore_tail()
-            else:
-                self.mode = value
+            self.mode = value
             self._touch()
             return True
 
@@ -2901,13 +2706,6 @@ class Player:
         except Exception as e:
             log("размер обложки не задан:", e)
         self.request_status(link, cover=True)
-        try:
-            if QUEUE.needs_order_repair():
-                library = queue_items_from_uri(URI_ALL_SONGS)
-                if QUEUE.repair_order_from_library(library):
-                    self.publish()
-        except Exception as e:
-            log("порядок очереди не восстановлен:", e)
 
     def _read_uuid_meta(self, link):
         """Перечитать uuid и теги — для проверки, что обложка от того же трека."""
@@ -3863,19 +3661,32 @@ class Handler(BaseHTTPRequestHandler):
             added = QUEUE.add(queue_items_from_uri(b.get("uri")),
                               str(b.get("position") or "end"))
         elif action == "add_random":
-            # Сначала кладём медиатеку в исходном порядке, а «вперемешку»
-            # включаем как режим очереди: тогда «Подряд» вернёт обычный
-            # порядок медиатеки, а не останется навсегда перемешанным.
             # Кнопка «+ Случайные песни» не передаёт uri — берём всю медиатеку.
+            # Перемешиваем добавленный список и включаем режим очереди
+            # «Вперемешку»; R1 при этом остаётся в режиме «подряд».
             added = QUEUE.add(queue_items_from_uri(b.get("uri") or URI_ALL_SONGS),
                               str(b.get("position") or "end"))
             if added:
                 if QUEUE.mode == 4:
-                    # Уже «вперемешку»: перемешиваем и добавленный хвост,
-                    # не теряя исходный порядок для «Подряд».
                     QUEUE.reshuffle_pending()
                 else:
                     QUEUE.set_shuffle(True)
+        elif action == "play_shuffled":
+            # «Вперемешку» из медиатеки/альбома/артиста: не переключаем R1 в
+            # shuffle, а собираем перемешанную очередь и запускаем её с начала.
+            items = b.get("items")
+            if not isinstance(items, list) or not items:
+                items = queue_items_from_uri(b.get("uri") or URI_ALL_SONGS)
+            QUEUE.clear()
+            added = QUEUE.add(items, "end")
+            if not added:
+                raise ValueError("список пуст")
+            QUEUE.set_shuffle(True)
+            with PLAYER.lock:
+                origin = PLAYER.state.get("uuid")
+            item = QUEUE.play_index(0, from_uuid=origin)
+            if not (item and PLAYER.play_item(item)):
+                raise ValueError("плеер не начал воспроизведение")
         elif action == "play":
             try:
                 index = int(b.get("index") if b.get("index") is not None else 0)
@@ -3890,11 +3701,7 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "remove":
             QUEUE.remove(b.get("id"))
         elif action == "move":
-            if not QUEUE.move(b.get("id"), b.get("to")) and QUEUE.shuffle:
-                self._send(200, {"ok": False,
-                                 "error": "Выключите «Вперемешку», чтобы менять порядок",
-                                 "added": 0, "queue": QUEUE.full()})
-                return
+            QUEUE.move(b.get("id"), b.get("to"))
         elif action == "clear":
             QUEUE.clear()
         elif action == "deactivate":

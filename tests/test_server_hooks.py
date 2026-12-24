@@ -1,3 +1,4 @@
+import ctypes
 import json
 import os
 import struct
@@ -22,6 +23,8 @@ os.environ["HIBY_COVER_CACHE"] = str(_TMP / "covers")
 
 import app  # noqa: E402
 import server  # noqa: E402
+
+_WINDOW_API = app.WindowApi
 
 
 def wait_until(predicate, timeout=3.0, interval=0.005):
@@ -144,16 +147,41 @@ class FakeShellWindow:
             closing=FakeShellEvent())
         self.scripts = []
         self.kwargs = {}
+        self.destroy_calls = 0
 
     def evaluate_js(self, script):
         self.scripts.append(script)
         return True
+
+    def destroy(self):
+        self.destroy_calls += 1
+
+
+class FakeTray:
+    instances = []
+    start_ok = True
+
+    def __init__(self, on_show=None, on_exit=None, tooltip=""):
+        self.on_show = on_show
+        self.on_exit = on_exit
+        self.tooltip = tooltip
+        self.started = False
+        self.stopped = False
+        FakeTray.instances.append(self)
+
+    def start(self):
+        self.started = self.start_ok
+        return self.started
+
+    def stop(self):
+        self.stopped = True
 
 
 class FakeWebview:
     def __init__(self):
         self.windows = []
         self.start_kwargs = None
+        self.on_start = None
 
     def create_window(self, title, url, **kwargs):
         window = FakeShellWindow()
@@ -165,6 +193,9 @@ class FakeWebview:
 
     def start(self, **kwargs):
         self.start_kwargs = kwargs
+        callback = self.on_start
+        if callable(callback):
+            callback(self.windows[0] if self.windows else None)
 
 
 class FakeWindowApi:
@@ -177,10 +208,20 @@ class FakeWindowApi:
         self.bounds_calls = []
         self.toggle_calls = 0
         self.native_bounds_calls = 0
+        self.hide_calls = 0
+        self.show_calls = 0
         FakeWindowApi.instances.append(self)
 
     def _bind(self, window):
         self._window = window
+
+    def hide_window(self):
+        self.hide_calls += 1
+        return True
+
+    def show_window(self):
+        self.show_calls += 1
+        return True
 
     def _set_maximized_bounds(self):
         self.native_bounds_calls += 1
@@ -199,13 +240,25 @@ class FakeWindowApi:
     def _bounds(self):
         return [0, 0, 1280, 820]
 
+    def get_settings(self):
+        return app.settings_snapshot()
+
+    def set_setting(self, name, value):
+        return _WINDOW_API.set_setting(self, name, value)
+
 
 class OpenWindowTests(unittest.TestCase):
-    def open(self, saved, bounds_visible=True):
+    def open(self, saved, bounds_visible=True, minimized=False, tray=False,
+             during_start=None):
         FakeWindowApi.instances.clear()
+        FakeTray.instances.clear()
+        FakeTray.start_ok = True
         webview = FakeWebview()
+        webview.on_start = during_start
         patches = [
             mock.patch.object(app, "WindowApi", FakeWindowApi),
+            mock.patch.object(app, "TrayIcon", FakeTray),
+            mock.patch.object(app, "tray_enabled", return_value=tray),
             mock.patch.object(app, "load_window_state", return_value=saved),
             mock.patch.object(app, "bounds_visible",
                               return_value=bounds_visible),
@@ -218,7 +271,8 @@ class OpenWindowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(app, "data_dir",
                                    return_value=Path(tmp)):
-                app.open_window(webview, "http://127.0.0.1:8080/", False)
+                app.open_window(webview, "http://127.0.0.1:8080/", False,
+                                minimized)
         return webview, FakeWindowApi.instances[-1]
 
     def test_maximized_without_saved_bounds_starts_maximized(self):
@@ -265,8 +319,162 @@ class OpenWindowTests(unittest.TestCase):
         webview, api = self.open(saved, bounds_visible=False)
         window = webview.windows[0]
         self.assertEqual(window.kwargs["width"], 1280)
+        self.assertNotIn("hidden", window.kwargs)
         window.events.shown.fire()
         self.assertEqual(api.bounds_calls, [])
+
+    def test_tray_close_hides_and_show_restores_then_exit_stops(self):
+        seen = {}
+
+        def during(window):
+            api = FakeWindowApi.instances[-1]
+            tray = FakeTray.instances[0]
+            seen["started"] = tray.started
+            window.events.shown.fire()
+            with mock.patch.object(app, "save_window_state") as save:
+                seen["closing"] = window.events.closing.fire()[0]
+                seen["saved"] = save.called
+            tray.on_show()
+            seen["show_calls"] = api.show_calls
+            tray.on_exit()
+            seen["stopped"] = tray.stopped
+            seen["destroy"] = window.destroy_calls
+            seen["hide_calls"] = api.hide_calls
+
+        webview, api = self.open({"bounds": None, "maximized": False},
+                                 tray=True, during_start=during)
+        window = webview.windows[0]
+        self.assertEqual(len(FakeTray.instances), 1)
+        self.assertTrue(seen["started"])
+        self.assertIs(seen["closing"], False)
+        self.assertFalse(seen["saved"])
+        self.assertEqual(seen["show_calls"], 1)
+        self.assertEqual(seen["hide_calls"], 1)
+        self.assertTrue(seen["stopped"])
+        self.assertEqual(seen["destroy"], 1)
+        self.assertIsNotNone(window)
+
+    def test_runtime_tray_setting_toggles_icon_and_close_behavior(self):
+        FakeWindowApi.instances.clear()
+        FakeTray.instances.clear()
+        FakeTray.start_ok = True
+        webview = FakeWebview()
+        seen = {}
+
+        def during(window):
+            api = FakeWindowApi.instances[-1]
+            window.events.shown.fire()
+            seen["before"] = len(FakeTray.instances)
+            res = api.set_setting("tray", True)
+            seen["on_ok"] = res["ok"] and res["tray"]
+            seen["after_on"] = len(FakeTray.instances)
+            tray = FakeTray.instances[0]
+            seen["started"] = tray.started
+            seen["closing_on"] = window.events.closing.fire()[0]
+            seen["hide_on"] = api.hide_calls
+            res = api.set_setting("tray", False)
+            seen["off_ok"] = res["ok"] and not res["tray"]
+            seen["stopped"] = tray.stopped
+            seen["closing_off"] = window.events.closing.fire()[0]
+            seen["hide_off"] = api.hide_calls
+
+        webview.on_start = during
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(app, "data_dir", return_value=Path(tmp)), \
+                mock.patch.object(app, "WindowApi", FakeWindowApi), \
+                mock.patch.object(app, "TrayIcon", FakeTray), \
+                mock.patch.object(app, "load_window_state",
+                                  return_value={"bounds": None,
+                                                "maximized": False}), \
+                mock.patch.object(app, "bounds_visible",
+                                  return_value=True), \
+                mock.patch.object(app, "system_background",
+                                  return_value="#000"), \
+                mock.patch.object(app, "autostart_enabled",
+                                  return_value=False), \
+                mock.patch.object(app, "save_window_state") as save:
+            app.open_window(webview, "http://127.0.0.1:8080/", False, False)
+            self.assertEqual(save.call_count, 1)   # только закрытие после off
+
+        self.assertEqual(seen["before"], 0)
+        self.assertTrue(seen["on_ok"])
+        self.assertEqual(seen["after_on"], 1)
+        self.assertTrue(seen["started"])
+        self.assertIs(seen["closing_on"], False)   # закрытие прячет в трей
+        self.assertEqual(seen["hide_on"], 1)
+        self.assertTrue(seen["off_ok"])
+        self.assertTrue(seen["stopped"])
+        self.assertIsNone(seen["closing_off"])     # теперь закрытие обычное
+        self.assertEqual(seen["hide_off"], 1)
+
+    def test_tray_start_failure_allows_normal_close(self):
+        with mock.patch.object(FakeTray, "start_ok", False):
+            webview, api = self.open({"bounds": None, "maximized": False},
+                                     tray=True)
+        window = webview.windows[0]
+        window.events.shown.fire()
+        with mock.patch.object(app, "save_window_state") as save:
+            self.assertIsNone(window.events.closing.fire()[0])
+            save.assert_called_once_with(api)
+        self.assertEqual(api.hide_calls, 0)
+
+    def test_minimized_starts_hidden_and_reveal_stops_temp_tray(self):
+        saved = {"bounds": [10, 20, 900, 700], "maximized": False}
+        seen = {}
+
+        def during(window):
+            api = FakeWindowApi.instances[-1]
+            tray = FakeTray.instances[0]
+            seen["started"] = tray.started
+            # shown от pywebview при скрытом старте не показывает окно и не
+            # применяет геометрию раньше времени.
+            window.events.shown.fire()
+            seen["bounds_before"] = list(api.bounds_calls)
+            seen["show_before"] = api.show_calls
+            tray.on_show()
+            seen["bounds_after"] = list(api.bounds_calls)
+            seen["show_after"] = api.show_calls
+            seen["stopped"] = tray.stopped
+            # После показа окно закрывается обычно.
+            with mock.patch.object(app, "save_window_state") as save:
+                seen["closing"] = window.events.closing.fire()[0]
+                seen["saved"] = save.called
+            seen["hide"] = api.hide_calls
+
+        webview, api = self.open(saved, minimized=True, tray=False,
+                                 during_start=during)
+        window = webview.windows[0]
+        self.assertIs(window.kwargs["hidden"], True)
+        self.assertEqual(len(FakeTray.instances), 1)
+        self.assertTrue(seen["started"])
+        self.assertEqual(seen["bounds_before"], [])
+        self.assertEqual(seen["show_before"], 0)
+        self.assertEqual(seen["bounds_after"], [[10, 20, 900, 700]])
+        self.assertEqual(seen["show_after"], 1)
+        self.assertTrue(seen["stopped"])     # трей был временным (настройка off)
+        self.assertIsNone(seen["closing"])
+        self.assertTrue(seen["saved"])
+        self.assertEqual(seen["hide"], 0)
+
+    def test_minimized_with_tray_setting_keeps_tray_for_close(self):
+        seen = {}
+
+        def during(window):
+            api = FakeWindowApi.instances[-1]
+            tray = FakeTray.instances[0]
+            window.events.shown.fire()
+            tray.on_show()
+            seen["show"] = api.show_calls
+            seen["stopped"] = tray.stopped
+            seen["closing"] = window.events.closing.fire()[0]
+            seen["hide"] = api.hide_calls
+
+        self.open({"bounds": None, "maximized": False},
+                  minimized=True, tray=True, during_start=during)
+        self.assertEqual(seen["show"], 1)
+        self.assertFalse(seen["stopped"])
+        self.assertIs(seen["closing"], False)
+        self.assertEqual(seen["hide"], 1)
 
 
 class RunFlowTests(unittest.TestCase):
@@ -282,8 +490,39 @@ class RunFlowTests(unittest.TestCase):
                 mock.patch.object(app, "start_bridge") as start:
             self.assertEqual(app.run(), 0)
         opened.assert_called_once_with(fake_webview,
-                                       "http://127.0.0.1:8321/", False)
+                                       "http://127.0.0.1:8321/", False, False)
         start.assert_not_called()
+
+    def test_minimized_flag_is_passed_to_window(self):
+        fake_webview = types.ModuleType("webview")
+        with mock.patch.dict(sys.modules, {"webview": fake_webview}), \
+                mock.patch.object(app, "bridge_alive", return_value=False), \
+                mock.patch.object(app, "acquire_instance_lock",
+                                  return_value=None), \
+                mock.patch.object(app, "running_bridge_url",
+                                  return_value="http://127.0.0.1:8321/"), \
+                mock.patch.object(app, "open_window") as opened, \
+                mock.patch.object(app, "start_bridge") as start:
+            self.assertEqual(app.run(minimized=True), 0)
+        opened.assert_called_once_with(fake_webview,
+                                       "http://127.0.0.1:8321/", False, True)
+        start.assert_not_called()
+
+    def test_main_minimized_flag_and_smoke_test(self):
+        with mock.patch.object(app, "setup_environment") as env, \
+                mock.patch.object(app, "setup_logging") as log, \
+                mock.patch.object(app, "run", return_value=0) as run:
+            self.assertEqual(app.main(["--minimized"]), 0)
+        env.assert_called_once_with(smoke=False)
+        log.assert_called_once_with()
+        run.assert_called_once_with(debug=False, minimized=True)
+
+        with mock.patch.object(app, "setup_environment"), \
+                mock.patch.object(app, "setup_logging") as log, \
+                mock.patch.object(app, "smoke_test", return_value=0) as smoke:
+            self.assertEqual(app.main(["--smoke-test"]), 0)
+        smoke.assert_called_once_with()
+        log.assert_not_called()
 
     def test_first_instance_cleanup_order_on_error(self):
         events = []
@@ -366,6 +605,282 @@ class LoggingTests(unittest.TestCase):
                     stream.close()
             text = (Path(tmp) / "app.log").read_text(encoding="utf-8")
             self.assertIn("ok", text)
+
+    def test_exception_hooks_write_traceback_and_ignore_noise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "app.log"
+            old_out, old_err = sys.stdout, sys.stderr
+            stream = None
+            try:
+                with mock.patch.object(app, "data_dir", return_value=Path(tmp)):
+                    app.setup_logging()
+                stream = sys.stderr
+                # Шум отключённых клиентов и Ctrl+C в лог не пишем.
+                app._log_exception(KeyboardInterrupt, KeyboardInterrupt(), None)
+                app._log_exception(ConnectionAbortedError,
+                                   ConnectionAbortedError(10053, "aborted"), None)
+                app._log_thread_exception(types.SimpleNamespace(
+                    exc_type=ConnectionAbortedError,
+                    exc_value=ConnectionAbortedError(10053, "aborted"),
+                    exc_traceback=None, thread=None))
+                self.assertEqual(path.read_text(encoding="utf-8"), "")
+
+                try:
+                    raise ValueError("boom")
+                except ValueError:
+                    exc_type, exc_value, exc_tb = sys.exc_info()
+                    app._log_exception(exc_type, exc_value, exc_tb)
+                try:
+                    raise RuntimeError("thread boom")
+                except RuntimeError:
+                    exc_type, exc_value, exc_tb = sys.exc_info()
+                    app._log_thread_exception(types.SimpleNamespace(
+                        exc_type=exc_type, exc_value=exc_value,
+                        exc_traceback=exc_tb,
+                        thread=types.SimpleNamespace(name="Worker")))
+                text = path.read_text(encoding="utf-8")
+                self.assertIn("ValueError: boom", text)
+                self.assertIn("Исключение в потоке Worker:", text)
+                self.assertIn("RuntimeError: thread boom", text)
+            finally:
+                sys.stdout, sys.stderr = old_out, old_err
+                if stream is not None:
+                    stream.close()
+
+    def test_clear_log_truncates_open_log_stream(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(app, "data_dir", return_value=Path(tmp)):
+            path = Path(tmp) / "app.log"
+            old_out, old_err = sys.stdout, sys.stderr
+            stream = None
+            try:
+                app.setup_logging()
+                stream = sys.stderr
+                stream.write("old error\n")
+                stream.flush()
+                self.assertGreater(path.stat().st_size, 0)
+                self.assertTrue(app.clear_log_file()["ok"])
+                self.assertEqual(path.stat().st_size, 0)
+                stream.write("new\n")
+                stream.flush()
+                self.assertEqual(path.read_text(encoding="utf-8"), "new\n")
+            finally:
+                sys.stdout, sys.stderr = old_out, old_err
+                if stream is not None:
+                    stream.close()
+
+
+class ShellSettingsTests(unittest.TestCase):
+    def test_settings_roundtrip_and_bad_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(app, "data_dir", return_value=Path(tmp)):
+                self.assertEqual(app.load_settings(), {"tray": False})
+                self.assertFalse(app.tray_enabled())
+                self.assertTrue(app.save_settings({"tray": True}))
+                self.assertEqual(app.load_settings(), {"tray": True})
+                self.assertTrue(app.tray_enabled())
+                path = app.settings_path()
+                path.write_bytes(b'\xef\xbb\xbf{"tray": 1, "extra": true}')
+                self.assertEqual(app.load_settings(), {"tray": True})
+                path.write_text("{broken", encoding="utf-8")
+                self.assertEqual(app.load_settings(), {"tray": False})
+                path.write_text("[1, 2]", encoding="utf-8")
+                self.assertEqual(app.load_settings(), {"tray": False})
+                path.write_text('{"tray": 0}', encoding="utf-8")
+                self.assertEqual(app.load_settings(), {"tray": False})
+
+    def test_autostart_with_fake_registry(self):
+        class FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class FakeWinreg:
+            HKEY_CURRENT_USER = object()
+            KEY_SET_VALUE = 1
+            REG_SZ = 1
+
+            def __init__(self):
+                self.values = {}
+
+            def CreateKeyEx(self, root, path, reserved, access):
+                return FakeKey()
+
+            def OpenKey(self, root, path):
+                return FakeKey()
+
+            def SetValueEx(self, key, name, reserved, typ, value):
+                self.values[name] = value
+
+            def QueryValueEx(self, key, name):
+                if name not in self.values:
+                    raise FileNotFoundError(name)
+                return self.values[name], self.REG_SZ
+
+            def DeleteValue(self, key, name):
+                if name not in self.values:
+                    raise FileNotFoundError(name)
+                del self.values[name]
+
+        fake = FakeWinreg()
+        with mock.patch.dict(sys.modules, {"winreg": fake}):
+            self.assertFalse(app.autostart_enabled())
+            self.assertTrue(app.set_autostart(True))
+            self.assertTrue(app.autostart_enabled())
+            command = fake.values[app.AUTOSTART_NAME]
+            self.assertIn("--minimized", command)
+            self.assertIn("app.py", command)
+            self.assertTrue(app.set_autostart(False))
+            self.assertFalse(app.autostart_enabled())
+            self.assertTrue(app.set_autostart(False))   # повторное удаление safe
+        with mock.patch.dict(sys.modules, {"winreg": None}):
+            self.assertFalse(app.autostart_enabled())
+            self.assertFalse(app.set_autostart(True))
+
+    def test_autostart_command_for_frozen_exe(self):
+        with mock.patch.object(app.sys, "frozen", True, create=True), \
+                mock.patch.object(app.sys, "executable",
+                                  r"C:\Apps\HiByPlayer.exe"):
+            self.assertEqual(app.autostart_command(),
+                             '"C:\\Apps\\HiByPlayer.exe" --minimized')
+
+    def test_settings_snapshot_has_paths_and_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "settings.json").write_text('{"tray": true}',
+                                                  encoding="utf-8")
+            with mock.patch.object(app, "data_dir", return_value=Path(tmp)), \
+                    mock.patch.object(app, "autostart_enabled",
+                                      return_value=True):
+                snap = app.settings_snapshot()
+        self.assertTrue(snap["ok"])
+        self.assertTrue(snap["available"])
+        self.assertTrue(snap["tray"])
+        self.assertTrue(snap["autostart"])
+        self.assertEqual(snap["log_path"], str(Path(tmp) / "app.log"))
+        self.assertEqual(snap["log_folder"], str(Path(tmp)))
+
+    def test_window_api_settings_and_log_actions(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(app, "data_dir", return_value=Path(tmp)), \
+                mock.patch.object(app, "autostart_enabled",
+                                  return_value=False), \
+                mock.patch.object(app, "set_autostart",
+                                  return_value=True) as autostart, \
+                mock.patch.object(app, "open_path", return_value=True) as opener:
+            api = app.WindowApi()
+            sync = mock.Mock()
+            api._tray_sync = sync
+
+            res = api.set_setting("tray", "true")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["tray"])
+            sync.assert_called_once()
+            self.assertTrue(app.load_settings()["tray"])
+
+            res = api.set_setting("tray", 0)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["tray"])
+            self.assertEqual(sync.call_count, 2)
+
+            res = api.set_setting("autostart", True)
+            self.assertTrue(res["ok"])
+            autostart.assert_called_once_with(True)
+
+            res = api.set_setting("bogus", True)
+            self.assertFalse(res["ok"])
+            self.assertIn("error", res)
+            self.assertTrue(api.get_settings()["available"])
+
+            log = Path(tmp) / "app.log"
+            log.write_text("boom\n", encoding="utf-8")
+            self.assertEqual(api.open_log(), {"ok": True})
+            opener.assert_any_call(log)
+            self.assertEqual(api.open_log_folder(), {"ok": True})
+            opener.assert_any_call(Path(tmp))
+            self.assertEqual(api.clear_log(), {"ok": True})
+            self.assertEqual(log.read_text(encoding="utf-8"), "")
+
+    def test_open_log_creates_missing_file_and_reports_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(app, "data_dir", return_value=Path(tmp)), \
+                mock.patch.object(app, "open_path", return_value=False):
+            res = app.open_log_file()
+            self.assertFalse(res["ok"])
+            self.assertIn("error", res)
+            self.assertTrue((Path(tmp) / "app.log").exists())
+            res = app.open_log_folder()
+            self.assertFalse(res["ok"])
+            self.assertIn("error", res)
+
+    def test_window_api_reports_setting_failures(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(app, "data_dir", return_value=Path(tmp)), \
+                mock.patch.object(app, "save_settings",
+                                  return_value=False), \
+                mock.patch.object(app, "set_autostart",
+                                  return_value=False):
+            api = app.WindowApi()
+            sync = mock.Mock()
+            api._tray_sync = sync
+            res = api.set_setting("tray", True)
+            self.assertFalse(res["ok"])
+            self.assertIn("error", res)
+            sync.assert_not_called()
+            res = api.set_setting("autostart", True)
+            self.assertFalse(res["ok"])
+            self.assertIn("error", res)
+
+
+class Win32SetupTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Win32 API доступен только на Windows")
+    def test_win32_configures_real_functions(self):
+        old = app._USER32
+        try:
+            app._USER32 = None
+            user32 = app._win32()
+            self.assertTrue(callable(user32.GetWindowRect))
+            self.assertTrue(callable(user32.SetWindowPos))
+            hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
+            self.assertTrue(hinst)
+        finally:
+            app._USER32 = old
+
+
+class TrayIconTests(unittest.TestCase):
+    def test_tooltip_is_truncated(self):
+        tray = app.TrayIcon(lambda: None, lambda: None, tooltip="x" * 200)
+        self.assertEqual(len(tray._tooltip), 127)
+
+    def test_start_fails_without_win32(self):
+        tray = app.TrayIcon(lambda: None, lambda: None)
+        with mock.patch.object(app, "_win32", side_effect=OSError("no")):
+            self.assertFalse(tray.start())
+        tray.stop()
+
+    def test_click_callback_dispatches_and_destroy_quits_loop(self):
+        shown = threading.Event()
+        tray = app.TrayIcon(shown.set, lambda: None)
+
+        class FakeUser32:
+            def __init__(self):
+                self.quit = None
+
+            def PostQuitMessage(self, code):
+                self.quit = code
+
+            def DefWindowProcW(self, *args):
+                return 42
+
+        fake = FakeUser32()
+        with mock.patch.object(app, "_win32", return_value=fake):
+            self.assertEqual(
+                tray._wndproc(None, tray._callback_msg, 0, tray.WM_LBUTTONUP),
+                0)
+            self.assertTrue(shown.wait(2.0))
+            self.assertEqual(tray._wndproc(None, tray.WM_DESTROY, 0, 0), 0)
+            self.assertEqual(fake.quit, 0)
 
 
 class WindowStateTests(unittest.TestCase):
@@ -884,7 +1399,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(snapshot["pos"], 0)
         self.assertFalse(snapshot["owner"])
 
-    def test_shuffle_reorders_upcoming_and_restores_original(self):
+    def test_shuffle_reorders_upcoming_and_off_keeps_order(self):
         queue = server.Queue(lead_ms=300)
         queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
                    for i in range(1, 8)], "end")
@@ -901,7 +1416,9 @@ class QueueTests(unittest.TestCase):
         self.assertTrue(queue.full()["shuffle"])
 
         self.assertTrue(queue.set_shuffle(False))
-        self.assertEqual([item["uuid"] for item in queue.full()["items"]], before)
+        self.assertEqual([item["uuid"] for item in queue.full()["items"]],
+                         after)
+        self.assertEqual(queue.full()["mode"], 1)
         self.assertFalse(queue.full()["shuffle"])
 
     def test_shuffle_keeps_nearest_track_for_next(self):
@@ -937,24 +1454,24 @@ class QueueTests(unittest.TestCase):
         with mock.patch.object(server.random, "shuffle",
                                lambda items: items.reverse()):
             queue.set_shuffle(True)           # предстоящие: u6..u2
+        self.assertEqual([item["uuid"] for item in queue.full()["items"]],
+                         ["u1", "u6", "u5", "u4", "u3", "u2"])
         queue.play_index(1)                   # сыграли u6
         queue.play_index(2)                   # сыграли u5, он теперь текущий
 
-        queue.set_shuffle(False)              # вышли из режима 4
+        queue.set_shuffle(False)              # порядок остаётся как есть
 
-        order = [item["uuid"] for item in queue.full()["items"]]
-        self.assertEqual(order[:3], ["u1", "u6", "u5"])   # история не тронута
-        self.assertEqual(sorted(order[3:]), ["u2", "u3", "u4"])  # никто не пропал
+        self.assertEqual([item["uuid"] for item in queue.full()["items"]],
+                         ["u1", "u6", "u5", "u4", "u3", "u2"])
         self.assertEqual(queue.full()["pos"], 2)
-        self.assertEqual(queue.next_item()["uuid"], "u2")
+        self.assertEqual(queue.next_item()["uuid"], "u4")
 
         with mock.patch.object(server.random, "shuffle",
                                lambda items: items.reverse()):
-            queue.set_shuffle(True)           # следующий цикл — снова только хвост
-
+            queue.set_shuffle(True)           # новый цикл — снова только хвост
         order = [item["uuid"] for item in queue.full()["items"]]
-        self.assertEqual(order[:3], ["u1", "u6", "u5"])
-        self.assertEqual(sorted(order[3:]), ["u2", "u3", "u4"])
+        self.assertEqual(order[:4], ["u1", "u6", "u5", "u4"])
+        self.assertEqual(sorted(order[4:]), ["u2", "u3"])
 
     def test_move_current_track_keeps_cursor_on_it(self):
         queue = server.Queue(lead_ms=300)
@@ -989,13 +1506,12 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(snapshot["owner"])
         self.assertEqual(snapshot["mode"], 1)
         self.assertFalse(snapshot["shuffle"])
-        self.assertIsNone(queue.saved_order)
         self.assertIsNone(queue.pending)
 
         queue.add([{"uuid": "ux", "name": "Next"}], "next")
         self.assertFalse(queue.full()["owner"])   # добавление не запускает очередь
 
-    def test_queue_modes_cycle_without_touching_shuffle_history(self):
+    def test_queue_modes_cycle_keep_shuffled_order(self):
         queue = server.Queue(lead_ms=300)
         queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
                    for i in range(1, 7)], "end")
@@ -1012,14 +1528,13 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(queue.full()["mode"], 2)
         self.assertFalse(queue.full()["shuffle"])
         self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                         ["u1", "u2", "u3", "u4", "u5", "u6"])
-        self.assertIsNone(queue.saved_order)
+                         ["u1", "u6", "u5", "u4", "u3", "u2"])
 
         self.assertTrue(queue.set_mode(3))        # повтор текущего
         self.assertEqual(queue.full()["mode"], 3)
         self.assertEqual(queue.next_item(auto=True)["uuid"], "u1")
         self.assertEqual(queue.full()["pos"], 0)
-        self.assertEqual(queue.next_item()["uuid"], "u2")   # ручной next идёт дальше
+        self.assertEqual(queue.next_item()["uuid"], "u6")   # ручной next идёт дальше
         self.assertEqual(queue.full()["pos"], 1)
 
     def test_shuffle_history_survives_repeated_mode_switches(self):
@@ -1033,21 +1548,20 @@ class QueueTests(unittest.TestCase):
             queue.set_mode(4)                     # u1, u5, u4, u3, u2
             self.assertEqual(queue.next_item()["uuid"], "u5")
             self.assertEqual(queue.next_item()["uuid"], "u4")
-            queue.set_mode(1)                     # хвост в исходном порядке
+            queue.set_mode(1)                     # порядок не меняется
             order = [it["uuid"] for it in queue.full()["items"]]
-            self.assertEqual(order, ["u1", "u5", "u4", "u2", "u3"])
+            self.assertEqual(order, ["u1", "u5", "u4", "u3", "u2"])
             queue.set_mode(2)
             queue.set_mode(3)
             queue.set_mode(4)                     # снова только непрослушанный хвост
             order = [it["uuid"] for it in queue.full()["items"]]
-            self.assertEqual(order[:3], ["u1", "u5", "u4"])
-            self.assertEqual(sorted(order[3:]), ["u2", "u3"])
-            self.assertEqual(queue.next_item()["uuid"], "u3")
-            queue.set_mode(1)
+            self.assertEqual(order, ["u1", "u5", "u4", "u2", "u3"])
             self.assertEqual(queue.next_item()["uuid"], "u2")
+            queue.set_mode(1)
+            self.assertEqual(queue.next_item()["uuid"], "u3")
             # Ни один уже сыгранный трек не вернулся в предстоящие.
             self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                             ["u1", "u5", "u4", "u3", "u2"])
+                             ["u1", "u5", "u4", "u2", "u3"])
 
     def test_shuffle_start_new_cycle_without_repeats(self):
         queue = server.Queue(lead_ms=300)
@@ -1063,7 +1577,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(sorted(seen), ["u1", "u2", "u3", "u4"])
         self.assertEqual(queue.full()["pos"], 3)
 
-    def test_prev_wrap_restores_canonical_order(self):
+    def test_prev_wrap_keeps_current_order_after_shuffle_off(self):
         queue = server.Queue(lead_ms=300)
         queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
                    for i in range(1, 5)], "end")
@@ -1072,16 +1586,15 @@ class QueueTests(unittest.TestCase):
                                lambda items: items.reverse()):
             queue.set_shuffle(True)           # u1, u4, u3, u2
         queue.play_index(1)                   # u4
-        queue.set_shuffle(False)              # u1, u4, u2, u3
+        queue.set_shuffle(False)              # u1, u4, u3, u2
         self.assertEqual(queue.prev_item()["uuid"], "u1")
 
-        self.assertEqual(queue.prev_item()["uuid"], "u4")
+        self.assertEqual(queue.prev_item()["uuid"], "u2")
         self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                         ["u1", "u2", "u3", "u4"])
+                         ["u1", "u4", "u3", "u2"])
         self.assertEqual(queue.full()["pos"], 3)
-        self.assertIsNone(queue.saved_order)
 
-    def test_shuffle_restores_original_order_on_next_cycle(self):
+    def test_shuffle_off_keeps_order_and_wraps_current_order(self):
         queue = server.Queue(lead_ms=300)
         queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
                    for i in range(1, 7)], "end")
@@ -1094,20 +1607,18 @@ class QueueTests(unittest.TestCase):
         queue.set_shuffle(False)
 
         self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                         ["u1", "u6", "u5", "u2", "u3", "u4"])
-        self.assertIsNotNone(queue.saved_order)
-        self.assertEqual(queue.next_item()["uuid"], "u2")
-        self.assertEqual(queue.next_item()["uuid"], "u3")
+                         ["u1", "u6", "u5", "u4", "u3", "u2"])
         self.assertEqual(queue.next_item()["uuid"], "u4")
-        # Круг закончился — список и курсор возвращаются к исходному порядку.
+        self.assertEqual(queue.next_item()["uuid"], "u3")
+        self.assertEqual(queue.next_item()["uuid"], "u2")
+        # Круг закончился — обычный режим зацикливает текущий порядок.
         self.assertEqual(queue.next_item()["uuid"], "u1")
         self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                         ["u1", "u2", "u3", "u4", "u5", "u6"])
+                         ["u1", "u6", "u5", "u4", "u3", "u2"])
         self.assertEqual(queue.full()["pos"], 0)
-        self.assertIsNone(queue.saved_order)
-        self.assertEqual(queue.next_item()["uuid"], "u2")
+        self.assertEqual(queue.next_item()["uuid"], "u6")
 
-    def test_shuffle_cycle_wrap_then_off_restores_canonical_order(self):
+    def test_shuffle_cycle_wrap_reshuffles_full_list(self):
         queue = server.Queue(lead_ms=300)
         queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
                    for i in range(1, 6)], "end")
@@ -1117,71 +1628,66 @@ class QueueTests(unittest.TestCase):
             queue.set_shuffle(True)           # u1, u5, u4, u3, u2
             for expected in ("u5", "u4", "u3", "u2"):
                 self.assertEqual(queue.next_item()["uuid"], expected)
-            # Зацикливание в шаффле начинает новый перемешанный круг.
+            # Зацикливание в шаффле начинает новый перемешанный круг,
+            # не повторяя только что игравший трек первым.
             self.assertEqual(queue.next_item()["uuid"], "u1")
             self.assertEqual(queue.full()["pos"], 0)
+            self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                             ["u1", "u3", "u4", "u5", "u2"])
             self.assertTrue(queue.set_shuffle(False))
 
         self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                         ["u1", "u2", "u3", "u4", "u5"])
-        self.assertIsNone(queue.saved_order)
-        self.assertEqual(queue.next_item()["uuid"], "u2")
-
-    def test_queue_mutations_keep_canonical_order_for_restore(self):
-        queue = server.Queue(lead_ms=300)
-        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
-                   for i in range(1, 5)], "end")
-        queue.play_index(0)
-        with mock.patch.object(server.random, "shuffle",
-                               lambda items: items.reverse()):
-            queue.set_shuffle(True)           # u1, u4, u3, u2
-        queue.play_index(1)                   # u4
-        queue.set_shuffle(False)              # u1, u4, u2, u3
-        saved = list(queue.saved_order)
-
-        queue.add([{"uuid": "ux", "name": "X"}], "end")
-        self.assertEqual(queue.saved_order, saved + [queue.items[-1]["id"]])
-        queue.add([{"uuid": "uy", "name": "Y"}], "next")
-        current_id = queue.items[queue.pos]["id"]
-        self.assertEqual(queue.saved_order.index(current_id) + 1,
-                         queue.saved_order.index(queue.items[queue.pos + 1]["id"]))
-        uy_id = queue.items[queue.pos + 1]["id"]
-        queue.remove(uy_id)
-        self.assertEqual(queue.saved_order, saved + [queue.items[-1]["id"]])
-        ux_id = queue.items[-1]["id"]
-        queue.move(ux_id, 0)
-        self.assertEqual(queue.saved_order[0], ux_id)
-        # На новом круге порядок с учётом правок снова единый.
-        queue.play_index(len(queue.items) - 1)
-        self.assertEqual(queue.next_item()["uuid"], "ux")
-        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                         ["ux", "u1", "u2", "u3", "u4"])
-        self.assertIsNone(queue.saved_order)
-
-    def test_move_in_restored_tail_keeps_canonical_order_consistent(self):
-        queue = server.Queue(lead_ms=300)
-        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
-                   for i in range(1, 5)], "end")
-        queue.play_index(0)
-        with mock.patch.object(server.random, "shuffle",
-                               lambda items: items.reverse()):
-            queue.set_shuffle(True)           # u1, u4, u3, u2
-        queue.play_index(1)                   # u4
-        queue.set_shuffle(False)              # u1, u4, u2, u3
-        items = queue.full()["items"]
-        u3_id, u2_id = items[3]["id"], items[2]["id"]
-
-        self.assertTrue(queue.move(u3_id, 2))  # u1, u4, u3, u2
-        self.assertEqual(queue.saved_order,
-                         [items[0]["id"], u3_id, u2_id, items[1]["id"]])
+                         ["u1", "u3", "u4", "u5", "u2"])
         self.assertEqual(queue.next_item()["uuid"], "u3")
-        self.assertEqual(queue.next_item()["uuid"], "u2")
-        # После границы круга исходный порядок уже учитывает перестановку.
-        self.assertEqual(queue.next_item()["uuid"], "u1")
-        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                         ["u1", "u3", "u2", "u4"])
 
-    def test_reshuffle_pending_keeps_canonical_order(self):
+    def test_queue_mutations_keep_shuffled_order(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 5)], "end")
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)           # u1, u4, u3, u2
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u4", "u3", "u2"])
+        queue.add([{"uuid": "ux", "name": "X"}], "end")
+        queue.add([{"uuid": "uy", "name": "Y"}], "next")
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "uy", "u4", "u3", "u2", "ux"])
+        self.assertEqual(queue.full()["pos"], 0)
+        self.assertEqual(queue.full()["mode"], 4)
+
+        uy_id = queue.items[1]["id"]
+        self.assertTrue(queue.remove(uy_id))
+        ux_id = queue.items[-1]["id"]
+        self.assertTrue(queue.move(ux_id, 0))
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["ux", "u1", "u4", "u3", "u2"])
+        self.assertEqual(queue.items[queue.pos]["uuid"], "u1")
+        self.assertEqual(queue.full()["pos"], 1)
+
+    def test_move_in_shuffled_tail_keeps_cursor_and_order(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(1, 5)], "end")
+        queue.play_index(0)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()):
+            queue.set_shuffle(True)           # u1, u4, u3, u2
+        queue.play_index(1)                   # u4
+        queue.set_shuffle(False)              # u1, u4, u3, u2
+        items = queue.full()["items"]
+        u2_id = next(it["id"] for it in items if it["uuid"] == "u2")
+
+        self.assertTrue(queue.move(u2_id, 2))  # u1, u4, u2, u3
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u4", "u2", "u3"])
+        self.assertEqual(queue.full()["pos"], 1)
+        self.assertEqual(queue.next_item()["uuid"], "u2")
+        self.assertEqual(queue.next_item()["uuid"], "u3")
+        self.assertEqual(queue.next_item()["uuid"], "u1")
+
+    def test_reshuffle_pending_reorders_upcoming_only(self):
         queue = server.Queue(lead_ms=300)
         queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
                    for i in range(1, 5)], "end")
@@ -1194,19 +1700,15 @@ class QueueTests(unittest.TestCase):
         with mock.patch.object(server.random, "shuffle",
                                lambda items: items.reverse()):
             self.assertTrue(queue.reshuffle_pending())
-        # Хвост перемешан, исходный порядок сохранён целиком.
-        self.assertEqual([it["uuid"] for it in queue.full()["items"]][0], "u1")
-        self.assertEqual(sorted(it["uuid"] for it in queue.full()["items"]),
-                         ["u1", "u2", "u3", "u4", "ux", "uy"])
-        self.assertEqual(queue.full()["mode"], 4)
-        self.assertIsNotNone(queue.saved_order)
-
-        queue.set_mode(1)
         self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                         ["u1", "u2", "u3", "u4", "ux", "uy"])
-        self.assertIsNone(queue.saved_order)
+                         ["u1", "uy", "ux", "u2", "u3", "u4"])
+        self.assertEqual(queue.full()["mode"], 4)
 
-    def test_move_is_rejected_while_shuffle_active(self):
+        self.assertTrue(queue.set_mode(1))
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "uy", "ux", "u2", "u3", "u4"])
+
+    def test_move_is_allowed_while_shuffle_active(self):
         queue = server.Queue(lead_ms=300)
         queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
                    for i in range(1, 4)], "end")
@@ -1218,8 +1720,10 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(order, ["u1", "u3", "u2"])
         item_id = queue.full()["items"][1]["id"]
 
-        self.assertFalse(queue.move(item_id, 0))
-        self.assertEqual([it["uuid"] for it in queue.full()["items"]], order)
+        self.assertTrue(queue.move(item_id, 2))
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u2", "u3"])
+        self.assertEqual(queue.full()["pos"], 0)
 
     def test_manual_change_during_pending_cancels_transition(self):
         queue = self.make_queue()
@@ -1458,27 +1962,22 @@ class QueuePersistenceTests(unittest.TestCase):
                                    lambda items: items.reverse()):
                 queue.set_shuffle(True)       # u1, u4, u3, u2
             queue.play_index(1)               # u4
-            queue.set_shuffle(False)          # u1, u4, u2, u3
-            self.assertIsNotNone(queue.saved_order)
+            queue.set_shuffle(False)          # u1, u4, u3, u2
             self.assertTrue(queue.flush())
 
             restored = server.Queue(lead_ms=300, path=path)
             self.assertTrue(restored.load())
             self.assertEqual(restored.full()["mode"], 1)
             self.assertEqual([it["uuid"] for it in restored.full()["items"]],
-                             ["u1", "u4", "u2", "u3"])
+                             ["u1", "u4", "u3", "u2"])
             self.assertEqual(restored.full()["pos"], 1)
-            self.assertEqual(restored.saved_order, [1, 2, 3, 4])
 
-            self.assertEqual(restored.next_item()["uuid"], "u2")
             self.assertEqual(restored.next_item()["uuid"], "u3")
+            self.assertEqual(restored.next_item()["uuid"], "u2")
             self.assertEqual(restored.next_item()["uuid"], "u1")
-            self.assertEqual([it["uuid"] for it in restored.full()["items"]],
-                             ["u1", "u2", "u3", "u4"])
-            self.assertEqual(restored.full()["pos"], 0)
-            self.assertIsNone(restored.saved_order)
+            self.assertEqual(restored.next_item()["uuid"], "u4")
 
-    def test_shuffle_mode_without_saved_order_restores_safely(self):
+    def test_shuffle_mode_without_saved_order_loads_as_is(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = self.make_path(tmp)
             raw = {
@@ -1494,127 +1993,72 @@ class QueuePersistenceTests(unittest.TestCase):
             restored = server.Queue(lead_ms=300, path=path)
             self.assertTrue(restored.load())
             self.assertEqual(restored.full()["mode"], 4)
-            self.assertEqual(restored.saved_order, [1, 2])
+            self.assertEqual([it["uuid"] for it in restored.full()["items"]],
+                             ["u1", "u2"])
             self.assertTrue(restored.set_mode(1))
             self.assertEqual([it["uuid"] for it in restored.full()["items"]],
                              ["u1", "u2"])
-            self.assertIsNone(restored.saved_order)
 
-    def test_legacy_random_all_songs_queue_is_reordered_from_library(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = self.make_path(tmp)
-            raw = {
-                "version": 2,
-                "items": [
-                    {"id": 11, "uuid": "u3", "name": "Three",
-                     "uri": "1#1@[01]", "album": ""},
-                    {"id": 12, "uuid": "u1", "name": "One",
-                     "uri": "1#1@[01]", "album": ""},
-                    {"id": 13, "uuid": "u4", "name": "Four",
-                     "uri": "1#1@[01]", "album": ""},
-                    {"id": 14, "uuid": "u2", "name": "Two",
-                     "uri": "1#1@[01]", "album": ""},
-                ],
-                "pos": 1, "owner": True, "mode": 1, "saved_order": None,
-                "seq": 14, "device_locked": True, "device_mode": 2,
-            }
-            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-
-            queue = server.Queue(lead_ms=300, path=path)
-            self.assertTrue(queue.load())
-            self.assertTrue(queue.needs_order_repair())
-            self.assertTrue(queue.repair_order_from_library(
-                [{"uuid": u} for u in ("u1", "u2", "u3", "u4")]))
-
-            full = queue.full()
-            self.assertEqual([it["uuid"] for it in full["items"]],
-                             ["u1", "u2", "u3", "u4"])
-            self.assertEqual(full["pos"], 0)     # курсор остался на u1
-            self.assertTrue(full["owner"])
-            self.assertTrue(queue.awaiting_confirm)
-            self.assertIsNone(queue.saved_order)
-            self.assertFalse(queue.needs_order_repair())
-            self.assertEqual(queue.next_item()["uuid"], "u2")
-
-            self.assertTrue(queue.flush())
-            saved = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(saved["order_version"], 2)
-            # После перезапуска старую очередь уже не перепроверяем.
-            restored = server.Queue(lead_ms=300, path=path)
-            restored.load()
-            self.assertFalse(restored.needs_order_repair())
-
-    def test_legacy_shuffle_queue_restores_canonical_saved_order(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = self.make_path(tmp)
-            raw = {
-                "version": 2,
-                "items": [
-                    {"id": 11, "uuid": "u3", "name": "Three",
-                     "uri": "1#1@[01]", "album": ""},
-                    {"id": 12, "uuid": "u1", "name": "One",
-                     "uri": "1#1@[01]", "album": ""},
-                    {"id": 13, "uuid": "u4", "name": "Four",
-                     "uri": "1#1@[01]", "album": ""},
-                    {"id": 14, "uuid": "u2", "name": "Two",
-                     "uri": "1#1@[01]", "album": ""},
-                ],
-                "pos": 0, "owner": True, "mode": 4,
-                "saved_order": [11, 12, 13, 14], "seq": 14,
-            }
-            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-
-            queue = server.Queue(lead_ms=300, path=path)
-            self.assertTrue(queue.load())
-            self.assertTrue(queue.needs_order_repair())
-            self.assertTrue(queue.repair_order_from_library(
-                [{"uuid": u} for u in ("u1", "u2", "u3", "u4")]))
-            self.assertEqual(queue.saved_order, [12, 14, 11, 13])
-            self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                             ["u3", "u1", "u4", "u2"])
-            self.assertTrue(queue.set_mode(1))
-            self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                             ["u3", "u1", "u2", "u4"])
-
-    def test_new_or_non_library_queue_is_not_marked_for_repair(self):
+    def test_legacy_order_fields_are_ignored_on_load(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = self.make_path(tmp)
             raw = {
                 "version": 2, "order_version": 2,
                 "items": [
-                    {"id": 1, "uuid": "u1", "name": "One",
+                    {"id": 11, "uuid": "u3", "name": "Three",
                      "uri": "1#1@[01]", "album": ""},
-                    {"id": 2, "uuid": "u2", "name": "Two",
+                    {"id": 12, "uuid": "u1", "name": "One",
+                     "uri": "1#1@[01]", "album": ""},
+                    {"id": 13, "uuid": "u4", "name": "Four",
+                     "uri": "1#1@[01]", "album": ""},
+                    {"id": 14, "uuid": "u2", "name": "Two",
                      "uri": "1#1@[01]", "album": ""},
                 ],
-                "pos": 0, "owner": False, "mode": 1, "seq": 2,
+                "pos": 1, "owner": True, "mode": 4,
+                "saved_order": [12, 14, 11, 13], "seq": 14,
+                "device_locked": True, "device_mode": 2,
             }
             path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
             queue = server.Queue(lead_ms=300, path=path)
-            queue.load()
-            self.assertFalse(queue.needs_order_repair())
+            self.assertTrue(queue.load())
+            full = queue.full()
+            self.assertEqual([it["uuid"] for it in full["items"]],
+                             ["u3", "u1", "u4", "u2"])
+            self.assertEqual(full["pos"], 1)
+            self.assertEqual(full["mode"], 4)
+            self.assertTrue(full["owner"])
+            self.assertEqual(queue.restore_device_mode(), 2)
+            self.assertFalse(hasattr(queue, "saved_order"))
+            self.assertFalse(hasattr(queue, "needs_order_repair"))
 
-            # Альбомная очередь (uri с именем альбома) — не старый add_random.
-            raw.pop("order_version")
-            raw["items"][0]["uri"] = "2#1@[05]Album"
-            raw["items"][0]["album"] = "Album"
-            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-            other = server.Queue(lead_ms=300, path=path)
-            other.load()
-            self.assertFalse(other.needs_order_repair())
+            self.assertTrue(queue.set_mode(1))
+            self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                             ["u3", "u1", "u4", "u2"])
+            self.assertTrue(queue.flush())
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["mode"], 1)
+            self.assertNotIn("saved_order", saved)
+            self.assertNotIn("order_version", saved)
+            self.assertTrue(saved["device_locked"])
+            self.assertEqual(saved["device_mode"], 2)
 
-            # Несовпадающая медиатека: очередь не трогаем.
-            raw["items"][0]["uri"] = "1#1@[01]"
-            raw["items"][0]["album"] = ""
-            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-            legacy = server.Queue(lead_ms=300, path=path)
-            legacy.load()
-            self.assertTrue(legacy.needs_order_repair())
-            self.assertFalse(legacy.repair_order_from_library(
-                [{"uuid": "x%d" % i} for i in range(10)]))
-            self.assertEqual([it["uuid"] for it in legacy.full()["items"]],
-                             ["u1", "u2"])
-            self.assertFalse(legacy.needs_order_repair())
+    def test_flush_writes_current_order_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u1", "name": "One"},
+                       {"uuid": "u2", "name": "Two"}], "end")
+            queue.play_index(0)
+            queue.lock_device(2)
+            self.assertTrue(queue.flush())
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["version"], 2)
+            self.assertEqual(saved["mode"], 1)
+            self.assertTrue(saved["device_locked"])
+            self.assertEqual(saved["device_mode"], 2)
+            self.assertNotIn("saved_order", saved)
+            self.assertNotIn("order_version", saved)
 
     def test_cleared_queue_stays_empty_after_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2199,7 +2643,8 @@ class QueueDeviceModeTests(unittest.TestCase):
         player.play_item(queue.play_index(0))
 
         self.assertEqual(queue.full()["mode"], 1)
-        self.assertIsNone(queue.saved_order)
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u1", "u2"])
         self.assertEqual(link.modes, [1])
         self.assertEqual(queue.device_mode, 4)
 
@@ -2242,7 +2687,7 @@ class RandomQueueTests(unittest.TestCase):
         self.assertEqual([item["uuid"] for item in items],
                          ["u4", "u3", "u2", "u1", "u0"])
 
-    def test_add_random_preserves_canonical_order_for_mode_one(self):
+    def test_add_random_shuffles_and_mode_one_keeps_order(self):
         library = [{"uuid": "u%d" % i, "name": "Track %d" % i}
                    for i in range(5)]
         queue = server.Queue(lead_ms=300)
@@ -2271,15 +2716,82 @@ class RandomQueueTests(unittest.TestCase):
         self.assertTrue(queue.full()["shuffle"])
         self.assertEqual([it["uuid"] for it in queue.full()["items"]],
                          ["u4", "u3", "u2", "u1", "u0"])
-        self.assertIsNotNone(queue.saved_order)
         fake_player.sync_queue_device.assert_called_once()
         fake_player.publish.assert_called_once()
 
-        # Переключение на «Подряд» возвращает порядок исходной медиатеки.
+        # Переключение на «Подряд» продолжает текущий порядок списка.
         self.assertTrue(queue.set_mode(1))
         self.assertEqual([it["uuid"] for it in queue.full()["items"]],
-                         ["u0", "u1", "u2", "u3", "u4"])
-        self.assertIsNone(queue.saved_order)
+                         ["u4", "u3", "u2", "u1", "u0"])
+
+    def test_play_shuffled_handler_starts_shuffled_queue(self):
+        library = [{"uuid": "u%d" % i, "name": "Track %d" % i}
+                   for i in range(4)]
+        queue = server.Queue(lead_ms=300)
+        sent = {}
+        played = []
+
+        class Dummy:
+            def _json_body(self):
+                return {"action": "play_shuffled", "items": library}
+
+            def _send(self, code, payload):
+                sent["code"], sent["payload"] = code, payload
+
+        fake_player = mock.Mock()
+        fake_player.lock = threading.RLock()
+        fake_player.state = {"uuid": "old"}
+        fake_player.play_item.side_effect = lambda item: (
+            played.append(item) or True)
+        with mock.patch.object(server.random, "shuffle",
+                               lambda items: items.reverse()), \
+                mock.patch.object(server, "QUEUE", queue), \
+                mock.patch.object(server, "PLAYER", fake_player):
+            server.Handler._queue(Dummy(), None)
+
+        self.assertEqual(sent["code"], 200)
+        self.assertTrue(sent["payload"]["ok"])
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u3", "u2", "u1", "u0"])
+        self.assertEqual(queue.full()["mode"], 4)
+        self.assertTrue(queue.full()["owner"])
+        self.assertEqual(queue.full()["pos"], 0)
+        self.assertEqual([it["uuid"] for it in played], ["u3"])
+        fake_player.sync_queue_device.assert_called_once()
+        fake_player.publish.assert_called_once()
+
+    def test_play_shuffled_without_items_uses_whole_library(self):
+        library = [{"uuid": "u1", "name": "One"},
+                   {"uuid": "u2", "name": "Two"}]
+        queue = server.Queue(lead_ms=300)
+        sent = {}
+
+        class Dummy:
+            def _json_body(self):
+                return {"action": "play_shuffled"}
+
+            def _send(self, code, payload):
+                sent["code"], sent["payload"] = code, payload
+
+        seen = []
+        fake_player = mock.Mock()
+        fake_player.lock = threading.RLock()
+        fake_player.state = {"uuid": "old"}
+        with mock.patch.object(server, "queue_items_from_uri",
+                               lambda uri: (seen.append(uri) or
+                                            [dict(x) for x in library])), \
+                mock.patch.object(server.random, "shuffle",
+                                  lambda items: items.reverse()), \
+                mock.patch.object(server, "QUEUE", queue), \
+                mock.patch.object(server, "PLAYER", fake_player):
+            server.Handler._queue(Dummy(), None)
+
+        self.assertEqual(sent["code"], 200)
+        self.assertEqual(seen, [server.URI_ALL_SONGS])
+        self.assertEqual([it["uuid"] for it in queue.full()["items"]],
+                         ["u2", "u1"])
+        self.assertEqual(queue.full()["mode"], 4)
+        self.assertEqual(queue.snapshot()["count"], 2)
 
     def test_album_list_items_carry_album_name(self):
         class Link:

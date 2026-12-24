@@ -322,10 +322,28 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .qrow { display: flex; align-items: center; border-top: 1px solid var(--hair); }
 .rows li:first-child .qrow { border-top: 0; }
 .qrow:hover { background: var(--hover); }
-.qrow .qmain { flex: 1; min-width: 0; width: auto; border-top: 0; padding-right: 4px; }
+.qrow .qmain { flex: 1; min-width: 0; width: auto; border-top: 0; padding-right: 4px; cursor: pointer; }
 .qrow .qmain:hover { background: none; }   /* подсветка — у всей строки, не у кнопки */
-.qrow.current .qmain .meta b { color: var(--accent); }
+.qrow .qmain .meta { display: flex; flex-direction: column; justify-content: center; gap: 1px; min-width: 0; }
+.qname, .qartist {
+  display: block; width: 100%; max-width: 100%; margin: 0; padding: 0;
+  border: 0; border-radius: 4px; background: none; color: inherit;
+  font: inherit; text-align: left;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.qname { font-weight: 500; font-size: 14px; }
+.qartist { font-size: 13px; color: var(--text2); }
+.qname[hidden], .qartist[hidden] { display: none; }
+.qname[data-clickable="true"], .qartist[data-clickable="true"] { cursor: pointer; }
+.qname[data-clickable="true"]:hover, .qartist[data-clickable="true"]:hover {
+  text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px;
+}
+.qname[data-clickable="false"], .qartist[data-clickable="false"] { cursor: default; }
+.qname:focus-visible, .qartist:focus-visible { outline-offset: 1px; }
+.qrow.current .qmain .qname { color: var(--accent); }
 .qrow.current .qmain .idx { color: var(--accent); }
+.qrow .qplay { margin-right: 2px; }
+.qrow .qplay:focus-visible { opacity: 1; }
 .qdrag { flex: none; padding: 0 0 0 9px; color: var(--text2); opacity: 0;
          font-size: 13px; letter-spacing: -2px; cursor: grab; user-select: none; }
 .qdrag[hidden] { display: none; }
@@ -348,6 +366,32 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .qremove svg { width: 15px; height: 15px; fill: currentColor; }
 .qitem.dragging { opacity: .4; }
 .qitem.dragover .qrow { box-shadow: inset 0 2px 0 var(--accent); }
+
+/* ---- настройки ---- */
+.rows > .setting-row, .rows > .settings-actions, .rows > .settings-note {
+  border-top: 1px solid var(--hair);
+}
+.rows > .setting-row:first-child, .rows > .settings-note:first-child { border-top: 0; }
+.setting-row { display: flex; align-items: center; gap: 16px; padding: 15px 18px; }
+.setting-info { flex: 1; min-width: 0; }
+.setting-info b { display: block; font-size: 14.5px; font-weight: 600; }
+.setting-info span { display: block; margin-top: 3px; font-size: 13px; color: var(--text2); }
+.switch {
+  position: relative; flex: none; width: 46px; height: 27px; border-radius: 999px;
+  background: var(--active); transition: background .15s;
+}
+.switch::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 21px; height: 21px;
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.3);
+  transition: transform .15s;
+}
+.switch[aria-checked="true"] { background: var(--accent); }
+.switch[aria-checked="true"]::after { transform: translateX(19px); }
+.switch:disabled { opacity: .45; cursor: default; }
+.settings-actions { display: flex; flex-wrap: wrap; gap: 10px; padding: 15px 18px; }
+.settings-note { padding: 13px 18px; font-size: 13px; color: var(--text2); overflow-wrap: anywhere; }
+.settings-note code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.settings-warn { color: var(--danger); }
 
 /* ---- контекстное меню ---- */
 .ctxmenu {
@@ -616,6 +660,7 @@ input[type="range"]::-moz-range-thumb {
   <symbol id="i-heart-line" viewBox="0 0 24 24"><path d="M12 20.3C12 20.3 3.6 15.5 3.6 9.8A4.6 4.6 0 0 1 12 6.7a4.6 4.6 0 0 1 8.4 3.1c0 5.7-8.4 10.5-8.4 10.5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
   <symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm0 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm1 3v5.2l3.6 2.1-1 1.7L11 13V7h2z"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M4 4h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></symbol>
   <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16a1 1 0 1 1 0 2H4a1 1 0 1 1 0-2zm0 5h16a1 1 0 1 1 0 2H4a1 1 0 1 1 0-2zm0 5h16a1 1 0 1 1 0 2H4a1 1 0 1 1 0-2z"/></symbol>
   <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.2 5 12 10.8 17.8 5a1 1 0 1 1 1.4 1.4L13.4 12l5.8 5.8a1 1 0 1 1-1.4 1.4L12 13.4l-5.8 5.8a1 1 0 1 1-1.4-1.4L10.6 12 4.8 6.2A1 1 0 0 1 6.2 5z"/></symbol>
   <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9.3 18.7a1 1 0 0 1 0-1.4L14.6 12 9.3 6.7a1 1 0 1 1 1.4-1.4l6 6a1 1 0 0 1 0 1.4l-6 6a1 1 0 0 1-1.4 0z"/></symbol>
@@ -808,7 +853,9 @@ const NAV = [
   ["Недавние", "1#1@[09]", "i-clock"],
   ["Очередь", "queue", "i-list"],
   ["Папки", ROOT_FILES, "i-folder"],
+  ["Настройки", "settings", "i-settings"],
 ];
+const SETTINGS_VIEW = "settings";
 
 let S = {};                    // последний снапшот состояния от моста
 let posBase = 0, posAt = 0;    // интерполяция прогресса
@@ -1624,14 +1671,25 @@ async function queueMove(id, to) {
 }
 async function moveQueueItem(id, to, dir) {
   if (!(await queueMove(id, to))) return;
-  /* после перерисовки возвращаем фокус на ту же кнопку перемещения */
-  const li = Array.from($("rows").children)
-    .find((el) => el.dataset && el.dataset.id === String(id));
+  /* после перестановки возвращаем фокус на ту же кнопку перемещения */
+  const li = queueRowElement(id);
   if (!li) return;
   const first = dir < 0 ? ".qmove.up:not(:disabled)" : ".qmove.down:not(:disabled)";
   const other = dir < 0 ? ".qmove.down:not(:disabled)" : ".qmove.up:not(:disabled)";
-  const target = li.querySelector(first) || li.querySelector(other) || li.querySelector(".qmain");
+  const target = li.querySelector(first) || li.querySelector(other) ||
+    li.querySelector(".qplay") || li.querySelector(".qname");
   if (target) target.focus();
+}
+function queueIndexOf(id) {
+  const items = queueState().items;
+  if (!Array.isArray(items)) return -1;
+  const key = String(id);
+  return items.findIndex((item) => String(item.id) === key);
+}
+function queueRowElement(id) {
+  const key = String(id);
+  return Array.from($("rows").children)
+    .find((el) => el.dataset && el.dataset.id === key) || null;
 }
 function catalogQueueItem(track, album) {
   const al = album || catalogAlbum(track.album_key);
@@ -1759,29 +1817,32 @@ function queueRow(item, index, q) {
   const li = document.createElement("li");
   li.className = "qitem";
   li.dataset.id = String(item.id);
-  li.draggable = !q.shuffle;
+  li.draggable = true;
   const current = q.owner && index === q.pos;
   const row = document.createElement("div");
   row.className = "qrow" + (current ? " current" : "");
 
-  /* ручка drag&drop — только визуальная подсказка; клавиатурная
+  /* ручка drag&drop — визуальная подсказка; клавиатурная
      альтернатива — кнопки ↑/↓ ниже */
   const grip = document.createElement("span");
   grip.className = "qdrag";
   grip.setAttribute("aria-hidden", "true");
   grip.textContent = "⋮⋮";
-  if (q.shuffle) grip.hidden = true;
-  else grip.title = "Перетащите, чтобы изменить порядок";
+  grip.title = "Перетащите, чтобы изменить порядок";
 
-  const main = document.createElement("button");
-  main.type = "button";
+  const main = document.createElement("div");
   main.className = "row qmain";
   main.dataset.uuid = item.uuid || "";
   main.dataset.index = index + 1;
   main.innerHTML = '<span class="idx"></span>' +
     '<span class="thumb" style="' + artStyle(item.name) + '"></span>' +
-    '<span class="meta"><b></b><span></span></span>' +
-    '<span class="badge"></span>';
+    '<span class="meta">' +
+      '<button type="button" class="qname" data-act="name" data-clickable="false"></button>' +
+      '<button type="button" class="qartist" data-act="artist" data-clickable="false" hidden></button>' +
+    '</span>' +
+    '<span class="badge"></span>' +
+    '<button type="button" class="rowplay qplay" data-act="play" title="Играть с этого трека">' +
+      '<svg aria-hidden="true"><use href="#i-play"/></svg></button>';
   main.querySelector(".idx").textContent = index + 1;
   const thumb = main.querySelector(".thumb");
   thumb.textContent = (item.name || "♪").trim().charAt(0).toUpperCase();
@@ -1796,44 +1857,85 @@ function queueRow(item, index, q) {
     thumb.prepend(img);
     applyCover(img);
   }
-  main.querySelector(".meta b").textContent = item.name || "(без названия)";
-  main.querySelector(".meta span").textContent =
-    [item.artist, item.album].filter(Boolean).join(" · ");
-  main.onclick = () => queuePlay(index);
-  main.oncontextmenu = (e) => showQueueItemMenu(e, item, index);
+
+  const nameBtn = main.querySelector(".qname");
+  nameBtn.textContent = item.name || "(без названия)";
+  const canOpenName = !!(item.uuid || item.album || item.artist);
+  nameBtn.dataset.clickable = canOpenName ? "true" : "false";
+  nameBtn.title = canOpenName ? "Перейти к альбому или артисту" : "";
+  nameBtn.setAttribute("aria-label", "Открыть в медиатеке: " + (item.name || "трек"));
+  nameBtn.onclick = (e) => openTrackTarget(e, {
+    uuid: item.uuid, meta: { title: item.name, artist: item.artist, album: item.album },
+  });
+
+  const artistText = [item.artist, item.album].filter(Boolean).join(" · ");
+  const artistBtn = main.querySelector(".qartist");
+  artistBtn.textContent = artistText;
+  artistBtn.hidden = !artistText;
+  const canOpenArtist = !!(item.artist || item.album);
+  artistBtn.dataset.clickable = canOpenArtist ? "true" : "false";
+  artistBtn.title = item.artist ? "Перейти к дискографии: " + item.artist
+    : (item.album ? "Перейти к альбому: " + item.album : "");
+  artistBtn.setAttribute("aria-label", item.artist
+    ? "Артист: " + item.artist : (item.album ? "Альбом: " + item.album : "Артист"));
+  artistBtn.onclick = (e) => {
+    const src = { uuid: item.uuid, meta: { title: item.name, artist: item.artist, album: item.album } };
+    if (item.artist) openTrackArtist(e, src);
+    else openTrackTarget(e, src);
+  };
+
+  const playBtn = main.querySelector(".qplay");
+  playBtn.setAttribute("aria-label", "Играть: " + (item.name || "трек"));
+  playBtn.onclick = (e) => {
+    e.stopPropagation();
+    const idx = queueIndexOf(item.id);
+    if (idx >= 0) queuePlay(idx);
+  };
+
+  main.onclick = (e) => {
+    if (e.target && typeof e.target.closest === "function" && e.target.closest("button")) return;
+    const idx = queueIndexOf(item.id);
+    if (idx >= 0) queuePlay(idx);
+  };
+  main.oncontextmenu = (e) => {
+    const idx = queueIndexOf(item.id);
+    showQueueItemMenu(e, item, idx >= 0 ? idx : index);
+  };
 
   const del = document.createElement("button");
   del.type = "button";
   del.className = "qremove";
+  del.dataset.act = "remove";
   del.title = "Убрать из очереди";
   del.setAttribute("aria-label", "Убрать «" + (item.name || "трек") + "» из очереди");
   del.innerHTML = '<svg aria-hidden="true"><use href="#i-close"/></svg>';
   del.onclick = (e) => { e.stopPropagation(); queueRemove(item.id); };
 
-  let moves = null;
-  if (!q.shuffle) {
-    moves = document.createElement("span");
-    moves.className = "qmoves";
-    const makeMove = (dir) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "qmove " + (dir < 0 ? "up" : "down");
-      b.title = dir < 0 ? "Переместить выше" : "Переместить ниже";
-      b.setAttribute("aria-label", "Переместить «" + (item.name || "трек") + "» " +
-        (dir < 0 ? "выше" : "ниже"));
-      b.disabled = dir < 0 ? index <= 0 : index >= q.count - 1;
-      b.innerHTML = '<svg aria-hidden="true"><use href="#i-chevron"/></svg>';
-      b.onclick = (e) => {
-        e.stopPropagation();
-        moveQueueItem(item.id, index + dir, dir);
-      };
-      return b;
+  const moves = document.createElement("span");
+  moves.className = "qmoves";
+  const makeMove = (dir) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "qmove " + (dir < 0 ? "up" : "down");
+    b.dataset.act = dir < 0 ? "up" : "down";
+    b.title = dir < 0 ? "Переместить выше" : "Переместить ниже";
+    b.setAttribute("aria-label", "Переместить «" + (item.name || "трек") + "» " +
+      (dir < 0 ? "выше" : "ниже"));
+    b.disabled = dir < 0 ? index <= 0 : index >= q.count - 1;
+    b.innerHTML = '<svg aria-hidden="true"><use href="#i-chevron"/></svg>';
+    b.onclick = (e) => {
+      e.stopPropagation();
+      const cur = queueIndexOf(item.id);
+      if (cur < 0) return;
+      const to = cur + dir;
+      if (to < 0 || to >= queueState().count) return;
+      moveQueueItem(item.id, to, dir);
     };
-    moves.append(makeMove(-1), makeMove(1));
-  }
+    return b;
+  };
+  moves.append(makeMove(-1), makeMove(1));
 
   li.addEventListener("dragstart", (e) => {
-    if (q.shuffle) { e.preventDefault(); return; }
     li.classList.add("dragging");
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", String(item.id));
@@ -1848,13 +1950,15 @@ function queueRow(item, index, q) {
   li.addEventListener("drop", (e) => {
     e.preventDefault();
     li.classList.remove("dragover");
-    const id = +e.dataTransfer.getData("text/plain");
-    if (id) queueMove(id, index);
+    const raw = e.dataTransfer.getData("text/plain");
+    const id = Number(raw);
+    if (raw === "" || !Number.isFinite(id)) return;
+    const to = queueIndexOf(item.id);
+    if (to < 0 || String(id) === String(item.id)) return;
+    queueMove(id, to);
   });
 
-  row.append(grip, main);
-  if (moves) row.append(moves);
-  row.append(del);
+  row.append(grip, main, moves, del);
   li.append(row);
   return li;
 }
@@ -1865,13 +1969,71 @@ function queueStructureSig(q) {
   if (!Array.isArray(q.items)) return "";
   return q.items.map((item) => item.id).join(",") + "|" + q.count;
 }
-function syncQueueCurrent(q) {
-  /* Сменился только играющий трек: обновляем подсветку, не пересоздавая
-     строки — иначе браузер заново тянет все обложки. */
-  Array.from($("rows").children).forEach((li, index) => {
+function syncQueueRows(q) {
+  /* Обновляем номера, границы ↑/↓ и подсветку текущего, не пересоздавая
+     строки — браузер не перезагружает обложки. */
+  const rows = $("rows");
+  Array.from(rows.children).forEach((li, index) => {
+    if (!li.classList || !li.classList.contains("qitem")) return;
     const row = li.querySelector(".qrow");
     if (row) row.classList.toggle("current", !!(q.owner && index === q.pos));
+    const idx = li.querySelector(".idx");
+    if (idx) idx.textContent = index + 1;
+    const main = li.querySelector(".qmain");
+    if (main) main.dataset.index = index + 1;
+    const up = li.querySelector(".qmove.up");
+    const down = li.querySelector(".qmove.down");
+    if (up) up.disabled = index <= 0;
+    if (down) down.disabled = index >= (q.count || 0) - 1;
   });
+}
+function queueRowsMatch(q) {
+  const rows = $("rows");
+  const items = q.items || [];
+  if (rows.childElementCount !== items.length) return false;
+  const have = new Set();
+  for (const li of rows.children) {
+    if (!li.classList || !li.classList.contains("qitem")) return false;
+    have.add(li.dataset.id);
+  }
+  if (have.size !== items.length) return false;
+  return items.every((item) => have.has(String(item.id)));
+}
+function reorderQueueRows(q) {
+  const rows = $("rows");
+  const existing = Array.from(rows.children)
+    .filter((li) => li.classList && li.classList.contains("qitem"));
+  if (existing.length !== q.items.length || !queueRowsMatch(q)) return false;
+  const byId = new Map(existing.map((li) => [li.dataset.id, li]));
+  const active = document.activeElement;
+  let focusId = null, focusAct = null;
+  if (active && active !== document.body && rows.contains(active)) {
+    const li = typeof active.closest === "function" ? active.closest("li.qitem") : null;
+    if (li) {
+      focusId = li.dataset.id;
+      focusAct = active.dataset && active.dataset.act ? active.dataset.act : null;
+    }
+  }
+  const already = rows.childElementCount === q.items.length &&
+    Array.from(rows.children).every((li, i) =>
+      li === byId.get(String(q.items[i].id)));
+  if (!already) {
+    for (const item of q.items) rows.append(byId.get(String(item.id)));
+  }
+  syncQueueRows(q);
+  if (focusId != null) {
+    const li = byId.get(focusId);
+    if (li) {
+      let target = focusAct
+        ? li.querySelector('[data-act="' + focusAct + '"]') : null;
+      if (!target || target.disabled) {
+        const buttons = Array.from(li.querySelectorAll("button:not(:disabled)"));
+        target = buttons.find((b) => b.dataset.act === focusAct) || buttons[0] || null;
+      }
+      if (target) target.focus({ preventScroll: true });
+    }
+  }
+  return true;
 }
 function scrollQueueToCurrent(q) {
   if (!q.owner || q.pos < 0) return;
@@ -1922,12 +2084,13 @@ function renderQueueView(opts) {
     const sig = queueStructureSig(q);
     const built = rows.childElementCount === q.items.length &&
       (!rows.firstElementChild || rows.firstElementChild.classList.contains("qitem"));
-    if (sig !== queueRenderedSig || !built) {
+    if (built && queueRowsMatch(q)) {
+      reorderQueueRows(q);
+      queueRenderedSig = sig;
+    } else {
       rows.replaceChildren();
       q.items.forEach((item, index) => rows.append(queueRow(item, index, q)));
       queueRenderedSig = sig;
-    } else {
-      syncQueueCurrent(q);
     }
     markPlaying();
     if (wantScroll) {
@@ -2096,6 +2259,159 @@ document.addEventListener("visibilitychange", () => {
 });
 updateScan();
 
+/* ======================================================= настройки оболочки */
+let shellSettings = { available: false, tray: false, autostart: false,
+                      log_path: "", log_folder: "" };
+let settingsLoaded = false, settingsBusy = false;
+function settingsApi() {
+  const api = shellApi();
+  return api && typeof api.get_settings === "function" ? api : null;
+}
+function mergeShellSettings(res) {
+  if (!res || typeof res !== "object") return false;
+  shellSettings = Object.assign({}, shellSettings, res, { available: true });
+  return true;
+}
+async function loadShellSettings() {
+  const api = settingsApi();
+  if (!api) {
+    shellSettings = Object.assign({}, shellSettings, { available: false });
+    settingsLoaded = true;
+    return;
+  }
+  try {
+    const res = await api.get_settings();
+    if (!res || typeof res !== "object") {
+      shellSettings = Object.assign({}, shellSettings, { available: false });
+    } else {
+      mergeShellSettings(res);
+    }
+  } catch {
+    shellSettings = Object.assign({}, shellSettings, { available: false });
+  }
+  settingsLoaded = true;
+}
+function refreshSettingsIfActive() {
+  const v = stack[stack.length - 1];
+  if (v && v.view === SETTINGS_VIEW) renderSettingsView();
+}
+async function toggleShellSetting(key, next) {
+  if (settingsBusy || !shellSettings.available) return;
+  settingsBusy = true;
+  refreshSettingsIfActive();
+  try {
+    const res = await shellCall("set_setting", key, next);
+    if (res && res.ok && mergeShellSettings(res)) {
+      toast(key === "tray"
+        ? (shellSettings.tray
+            ? "Закрытие окна будет сворачивать в трей"
+            : "Окно будет закрываться как обычно")
+        : (shellSettings.autostart ? "Автозапуск включён" : "Автозапуск выключен"));
+    } else if (res && res.error) {
+      toast(res.error);
+    } else {
+      toast("Не удалось изменить настройку");
+    }
+  } catch (e) {
+    toast(e.message || "Не удалось изменить настройку");
+  } finally {
+    settingsBusy = false;
+    const v = stack[stack.length - 1];
+    refreshSettingsIfActive();
+    if (v && v.view === SETTINGS_VIEW) {
+      const sw = $("rows").querySelector('[data-setting="' + key + '"]');
+      if (sw) sw.focus({ preventScroll: true });
+    }
+  }
+}
+async function runShellCommand(name, okMsg) {
+  if (!settingsApi()) return toast("Доступно только в настольном приложении HiByPlayer");
+  if (name === "clear_log" && !window.confirm("Очистить лог ошибок?")) return;
+  try {
+    const res = await shellCall(name);
+    if (!res || res.ok === false) {
+      toast((res && res.error) || "Не удалось выполнить действие");
+      return;
+    }
+    if (okMsg) toast(okMsg);
+  } catch (e) {
+    toast(e.message || "Не удалось выполнить действие");
+  }
+}
+function renderSettingsView() {
+  $("view-title").textContent = "Настройки";
+  $("view-count").textContent = "Поведение окна и журнал ошибок";
+  $("grid").replaceChildren();
+  $("more").hidden = true;
+  $("seg").hidden = true;
+  const rows = $("rows");
+  rows.replaceChildren();
+  const api = settingsApi();
+  if (!api && !shellSettings.available) {
+    const li = document.createElement("li");
+    li.className = "settings-note settings-warn";
+    li.textContent = "Настройки оболочки доступны только в настольном приложении HiByPlayer для Windows.";
+    rows.append(li);
+  } else if (!settingsLoaded) {
+    const li = document.createElement("li");
+    li.className = "settings-note";
+    li.textContent = "Загрузка настроек…";
+    rows.append(li);
+  }
+  const available = !!api && shellSettings.available;
+  const disabled = !available || settingsBusy;
+  const addSwitch = (key, title, desc) => {
+    const li = document.createElement("li");
+    li.className = "setting-row";
+    const info = document.createElement("div");
+    info.className = "setting-info";
+    const b = document.createElement("b");
+    b.textContent = title;
+    const sp = document.createElement("span");
+    sp.textContent = desc;
+    info.append(b, sp);
+    const sw = document.createElement("button");
+    sw.type = "button";
+    sw.className = "switch";
+    sw.dataset.setting = key;
+    sw.setAttribute("role", "switch");
+    sw.setAttribute("aria-checked", shellSettings[key] ? "true" : "false");
+    sw.setAttribute("aria-label", title);
+    sw.disabled = disabled;
+    sw.onclick = () => toggleShellSetting(key, !shellSettings[key]);
+    li.append(info, sw);
+    rows.append(li);
+  };
+  addSwitch("tray", "Сворачивать в трей",
+    "Кнопка закрытия окна скрывает HiByPlayer в системный трей; музыка продолжает играть.");
+  addSwitch("autostart", "Автозапуск",
+    "Запускать HiByPlayer при входе в Windows свёрнутым в трей.");
+  const actions = document.createElement("li");
+  actions.className = "settings-actions";
+  const actionBtn = (label, name, okMsg, ghost) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn" + (ghost ? " ghost" : "");
+    b.textContent = label;
+    b.disabled = !available;
+    b.onclick = () => runShellCommand(name, okMsg);
+    return b;
+  };
+  actions.append(
+    actionBtn("Открыть лог", "open_log"),
+    actionBtn("Папка с логом", "open_log_folder", null, true),
+    actionBtn("Очистить лог", "clear_log", "Лог очищен", true)
+  );
+  rows.append(actions);
+  const note = document.createElement("li");
+  note.className = "settings-note";
+  note.append("Лог ошибок: ");
+  const code = document.createElement("code");
+  code.textContent = shellSettings.log_path || "app.log в папке данных HiByPlayer";
+  note.append(code);
+  rows.append(note);
+}
+
 /* ======================================================= медиатека */
 function buildNav() {
   const nav = $("nav");
@@ -2130,6 +2446,16 @@ function openNav(i) {
     refreshQueue();
     return;
   }
+  if (uri === SETTINGS_VIEW) {
+    stack = [{ view: SETTINGS_VIEW, title: "Настройки" }];
+    settingsLoaded = false;
+    renderView(false);
+    loadShellSettings().then(() => {
+      const v = stack[stack.length - 1];
+      if (v && v.view === SETTINGS_VIEW) renderSettingsView();
+    });
+    return;
+  }
   if (uri === "1#0@[03]") { stack = [catalogRoot("artists")]; load(true); return; }
   if (uri === "1#0@[05]") { stack = [catalogRoot("albums")]; load(true); return; }
   push(uri, NAV[i][0]);
@@ -2147,6 +2473,10 @@ async function load(fresh) {
   if (!v) return;
   if (v.view === QUEUE_VIEW) {           // очередь хранится в мосте
     renderQueueView();
+    return;
+  }
+  if (v.view === SETTINGS_VIEW) {
+    renderSettingsView();
     return;
   }
   if (v.view) {                         // каталог артистов/альбомов
@@ -2348,15 +2678,13 @@ function catalogAlbumCard(album, artistPage) {
     onQueue: (position) => queueAdd(catalogQueueItems(tracks, album), position),
   });
 }
-async function playCatalogTrack(track, album, shuffle) {
+async function playCatalogTrack(track, album) {
   if (!track) return;
   const al = album || catalogAlbum(track.album_key);
   // URI альбома нужен, чтобы в очередь плеера встал весь альбом; без имени
   // устройства надёжнее общий список песен, чем несуществующий альбом.
   const uri = (al && al.device) ? ("2#1@[05]" + al.device) : "1#1@[01]";
-  const body = { uri, uuid: track.uuid };
-  if (shuffle) body.mode = 4;
-  await play(body);
+  await play({ uri, uuid: track.uuid });
 }
 function catalogTrackRow(track, i, album) {
   const li = document.createElement("li"), b = document.createElement("button");
@@ -2428,8 +2756,7 @@ function renderCatalogView(v) {
     }));
     acts.append(actBtn("Вперемешку", () => {
       if (!tracks.length) return;
-      play({ uri: catalogArtistUri(artist),
-             index: Math.floor(Math.random() * tracks.length), mode: 4 });
+      playShuffled({ items: catalogQueueItems(tracks) });
     }, true));
     acts.append(actBtn("В очередь", () => queueAdd(catalogQueueItems(tracks), "end"), true));
     for (const album of albums) grid.append(catalogAlbumCard(album, true));
@@ -2444,7 +2771,7 @@ function renderCatalogView(v) {
     acts.append(actBtn("Слушать", () => { if (tracks[0]) playCatalogTrack(tracks[0], album); }));
     acts.append(actBtn("Вперемешку", () => {
       if (!tracks.length) return;
-      playCatalogTrack(randomItem(tracks), album, true);
+      playShuffled({ items: catalogQueueItems(tracks, album) });
     }, true));
     acts.append(actBtn("В очередь", () => queueAdd(catalogQueueItems(tracks, album), "end"), true));
     tracks.forEach((track, i) => rows.append(catalogTrackRow(track, i, album)));
@@ -2452,15 +2779,16 @@ function renderCatalogView(v) {
   }
 }
 
-async function openTrackTarget(e) {
+async function openTrackTarget(e, src) {
   if (e) e.stopPropagation();
-  const m = S.meta || {};
+  const m = (src && src.meta) || S.meta || {};
+  const uuid = src && src.uuid !== undefined ? src.uuid : S.uuid;
   setOverlay(false);
   let data = null;
   if (!catalog) toast("Ищу трек в каталоге…");
   try { data = await ensureCatalog(); } catch (err) { toast(err.message); }
   if (data) {
-    const track = S.uuid ? data.tracks.find((t) => t.uuid === S.uuid) : null;
+    const track = uuid ? data.tracks.find((t) => t.uuid === uuid) : null;
     if (track) {
       const album = catalogAlbum(track.album_key);
       if (album && album.folder) return openCatalogAlbum(album);
@@ -2475,15 +2803,16 @@ async function openTrackTarget(e) {
   if (m.album) push("2#1@[05]" + m.album, m.album);
   else if (m.artist) push("3#0@[03]" + m.artist + "@[05]", m.artist);
 }
-async function openTrackArtist(e) {
+async function openTrackArtist(e, src) {
   if (e) e.stopPropagation();
-  const m = S.meta || {};
+  const m = (src && src.meta) || S.meta || {};
+  const uuid = src && src.uuid !== undefined ? src.uuid : S.uuid;
   setOverlay(false);
   let data = null;
   if (!catalog) toast("Ищу артиста в каталоге…");
   try { data = await ensureCatalog(); } catch (err) { toast(err.message); }
   if (data) {
-    const track = S.uuid ? data.tracks.find((t) => t.uuid === S.uuid) : null;
+    const track = uuid ? data.tracks.find((t) => t.uuid === uuid) : null;
     let artist = track ? catalogArtist(track.artist_key) : null;
     if (!artist) artist = findCatalogArtistByName(m.artist);
     if (artist) return openCatalogArtist(artist);
@@ -2518,13 +2847,20 @@ function childUri(uri, it) {
   return (+uri[0] + 1) + "#1" + uri.slice(3) + it.name;
 }
 
-/* «Вперемешку»: включаем shuffle плеера и стартуем со случайного трека, а не
-   с первого. Режим уходит в одном /api/play, чтобы очередь успела
-   выключиться и не перехватила смену режима. */
+/* «Вперемешку»: собираем перемешанную очередь на мосту и запускаем её с
+   начала. R1 остаётся в обычном режиме «подряд» и получает play_uuid. */
 function shuffleList(v) {
-  const total = v.size || v.items.length;
+  const total = v.size || (v.items ? v.items.length : 0);
   if (!total) return;
-  play({ uri: v.uri, index: Math.floor(Math.random() * total), mode: 4 });
+  playShuffled({ uri: v.uri });
+}
+async function playShuffled(body) {
+  try {
+    const r = await queueApi(Object.assign({ action: "play_shuffled" }, body));
+    if (!r.ok) toast("Не удалось запустить вперемешку");
+  } catch (e) {
+    toast(e.message || "Не удалось запустить вперемешку");
+  }
 }
 
 function randomItem(items) {
@@ -2536,6 +2872,7 @@ function renderView(loading) {
   if (!v) return;
   /* хлебные крошки */
   const cr = $("crumbs");
+  cr.hidden = v.view === SETTINGS_VIEW;
   cr.replaceChildren();
   const home = document.createElement("button");
   home.textContent = "Медиатека";
@@ -2553,6 +2890,7 @@ function renderView(loading) {
 
   $("view-title").textContent = v.title;
   if (v.view === QUEUE_VIEW) { renderQueueView({ scroll: true }); return; }
+  if (v.view === SETTINGS_VIEW) { renderSettingsView(); return; }
   if (v.view) { renderCatalogView(v); markPlaying(); return; }
   $("view-count").textContent = v.size == null ? "" :
     v.size + " " + (v.kind === "songs" ? plural(v.size, "трек", "трека", "треков")

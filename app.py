@@ -8,11 +8,15 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 
 APP_NAME = "HiByPlayer"
 DEFAULT_PORT = 8080
+SETTINGS_FILE = "settings.json"
+AUTOSTART_NAME = "HiByPlayer"
+AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def resource_dir():
@@ -22,12 +26,156 @@ def resource_dir():
     return Path(__file__).resolve().parent
 
 
+def icon_path():
+    return resource_dir() / "assets" / "icon.ico"
+
+
 def data_dir():
     """Пользовательские данные: конфиг, кэш обложек, лог, хранилище WebView."""
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     path = base / "HiByPlayer"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def settings_path():
+    return data_dir() / SETTINGS_FILE
+
+
+def log_path():
+    return data_dir() / "app.log"
+
+
+def load_settings():
+    """Настройки оболочки (сейчас: сворачивать ли окно в трей)."""
+    try:
+        raw = json.loads(settings_path().read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    return {"tray": bool(raw.get("tray"))}
+
+
+def save_settings(settings):
+    data = {"tray": bool((settings or {}).get("tray"))}
+    path = settings_path()
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def tray_enabled():
+    return bool(load_settings().get("tray"))
+
+
+def autostart_command():
+    if getattr(sys, "frozen", False):
+        return '"%s" --minimized' % sys.executable
+    exe = sys.executable
+    try:
+        pythonw = Path(exe).with_name("pythonw.exe")
+        if pythonw.is_file():
+            exe = str(pythonw)
+    except OSError:
+        pass
+    script = Path(__file__).resolve()
+    return '"%s" "%s" --minimized' % (exe, script)
+
+
+def autostart_enabled():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, AUTOSTART_NAME)
+        return bool(str(value).strip())
+    except (OSError, ImportError):
+        return False
+
+
+def set_autostart(enabled):
+    try:
+        import winreg
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0,
+                                winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ,
+                                  autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except (OSError, ImportError):
+        return False
+
+
+def settings_snapshot():
+    return {
+        "ok": True,
+        "available": True,
+        "tray": tray_enabled(),
+        "autostart": autostart_enabled(),
+        "log_path": str(log_path()),
+        "log_folder": str(data_dir()),
+    }
+
+
+def open_path(path):
+    try:
+        starter = getattr(os, "startfile", None)
+        if starter is None:
+            return False
+        starter(str(path))
+        return True
+    except OSError:
+        return False
+
+
+def open_log_file():
+    path = log_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+    except OSError as e:
+        return {"ok": False, "error": str(e)}
+    if open_path(path):
+        return {"ok": True}
+    return {"ok": False, "error": "Не удалось открыть лог"}
+
+
+def open_log_folder():
+    folder = data_dir()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return {"ok": False, "error": str(e)}
+    if open_path(folder):
+        return {"ok": True}
+    return {"ok": False, "error": "Не удалось открыть папку с логом"}
+
+
+def clear_log_file():
+    path = log_path()
+    try:
+        stream = sys.stderr
+        name = getattr(stream, "name", None) if stream is not None else None
+        if stream is not None and name is not None and Path(name) == path:
+            stream.flush()
+            stream.seek(0)
+            stream.truncate(0)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "w", encoding="utf-8"):
+                pass
+        return {"ok": True}
+    except (OSError, ValueError) as e:
+        return {"ok": False, "error": str(e)}
 
 
 def bridge_info_path():
@@ -224,7 +372,7 @@ def setup_environment(smoke=False):
 def setup_logging():
     """Без консоли (оконный exe) весь вывод server.py уходит в app.log."""
     try:
-        path = data_dir() / "app.log"
+        path = log_path()
         if path.exists() and path.stat().st_size > 1_000_000:
             path.replace(path.with_name("app.log.1"))
         stream = open(path, "a", encoding="utf-8", errors="replace",
@@ -233,6 +381,40 @@ def setup_logging():
         return
     sys.stdout = stream
     sys.stderr = stream
+    sys.excepthook = _log_exception
+    threading.excepthook = _log_thread_exception
+
+
+def _log_exception(exc_type, exc_value, exc_tb):
+    if issubclass(exc_type, KeyboardInterrupt):
+        return
+    # Обрыв HTTP-соединения клиентом — штатное событие, не засоряем лог.
+    if isinstance(exc_value, ConnectionAbortedError):
+        return
+    try:
+        stream = sys.stderr
+        if stream is not None:
+            traceback.print_exception(exc_type, exc_value, exc_tb, file=stream)
+            stream.flush()
+    except Exception:
+        pass
+
+
+def _log_thread_exception(args):
+    if issubclass(args.exc_type, KeyboardInterrupt):
+        return
+    if isinstance(args.exc_value, ConnectionAbortedError):
+        return
+    try:
+        stream = sys.stderr
+        if stream is not None:
+            thread_name = getattr(args.thread, "name", "") if args.thread else ""
+            stream.write("Исключение в потоке %s:\n" % thread_name)
+            traceback.print_exception(args.exc_type, args.exc_value,
+                                      args.exc_traceback, file=stream)
+            stream.flush()
+    except Exception:
+        pass
 
 
 def bridge_alive(port):
@@ -336,9 +518,332 @@ def _win32():
     user32.MonitorFromWindow.restype = ctypes.c_void_p
     user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.ShowWindow.restype = ctypes.c_bool
     user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    user32.SetForegroundWindow.restype = ctypes.c_bool
+    user32.IsIconic.argtypes = [ctypes.c_void_p]
+    user32.IsIconic.restype = ctypes.c_bool
+    # GetModuleHandleW живёт в kernel32, а не в user32: на user32 ctypes
+    # падает с AttributeError и роняет всю настройку Win32 (ресайз, трей).
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+    user32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                                  ctypes.c_uint, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_uint]
+    user32.LoadImageW.restype = ctypes.c_void_p
+    user32.LoadIconW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.LoadIconW.restype = ctypes.c_void_p
+    user32.DestroyIcon.argtypes = [ctypes.c_void_p]
+    user32.DestroyIcon.restype = ctypes.c_bool
+    user32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
+    user32.RegisterClassW.restype = ctypes.c_ushort
+    user32.UnregisterClassW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
+    user32.UnregisterClassW.restype = ctypes.c_bool
+    user32.CreateWindowExW.argtypes = [
+        ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    user32.CreateWindowExW.restype = ctypes.c_void_p
+    user32.DestroyWindow.argtypes = [ctypes.c_void_p]
+    user32.DestroyWindow.restype = ctypes.c_bool
+    user32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                      ctypes.c_size_t, ctypes.c_ssize_t]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_size_t, ctypes.c_ssize_t]
+    user32.PostMessageW.restype = ctypes.c_bool
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
+    user32.GetMessageW.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                   ctypes.c_uint, ctypes.c_uint]
+    user32.GetMessageW.restype = ctypes.c_int
+    user32.TranslateMessage.argtypes = [ctypes.c_void_p]
+    user32.TranslateMessage.restype = ctypes.c_bool
+    user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
+    user32.DispatchMessageW.restype = ctypes.c_ssize_t
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = ctypes.c_void_p
+    user32.AppendMenuW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                   ctypes.c_size_t, ctypes.c_wchar_p]
+    user32.AppendMenuW.restype = ctypes.c_bool
+    user32.TrackPopupMenu.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                      ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_void_p, ctypes.c_void_p]
+    user32.TrackPopupMenu.restype = ctypes.c_int
+    user32.DestroyMenu.argtypes = [ctypes.c_void_p]
+    user32.DestroyMenu.restype = ctypes.c_bool
+    user32.GetCursorPos.argtypes = [ctypes.c_void_p]
+    user32.GetCursorPos.restype = ctypes.c_bool
     _USER32 = user32
     return user32
+
+
+class _MSG(ctypes.Structure):
+    _fields_ = [("hwnd", ctypes.c_void_p),
+                ("message", ctypes.c_uint),
+                ("wParam", ctypes.c_size_t),
+                ("lParam", ctypes.c_ssize_t),
+                ("time", ctypes.c_uint),
+                ("pt", _Point)]
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_uint), ("Data2", ctypes.c_ushort),
+                ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint),
+        ("hWnd", ctypes.c_void_p),
+        ("uID", ctypes.c_uint),
+        ("uFlags", ctypes.c_uint),
+        ("uCallbackMessage", ctypes.c_uint),
+        ("hIcon", ctypes.c_void_p),
+        ("szTip", ctypes.c_wchar * 128),
+        ("dwState", ctypes.c_uint),
+        ("dwStateMask", ctypes.c_uint),
+        ("szInfo", ctypes.c_wchar * 256),
+        ("uVersion", ctypes.c_uint),
+        ("szInfoTitle", ctypes.c_wchar * 64),
+        ("dwInfoFlags", ctypes.c_uint),
+        ("guidItem", _GUID),
+        ("hBalloonIcon", ctypes.c_void_p),
+    ]
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", ctypes.c_uint),
+        ("lpfnWndProc", ctypes.c_void_p),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", ctypes.c_void_p),
+        ("hIcon", ctypes.c_void_p),
+        ("hCursor", ctypes.c_void_p),
+        ("hbrBackground", ctypes.c_void_p),
+        ("lpszMenuName", ctypes.c_wchar_p),
+        ("lpszClassName", ctypes.c_wchar_p),
+    ]
+
+
+def _wndproc_type():
+    factory = getattr(ctypes, "WINFUNCTYPE", None)
+    if factory is None:
+        return ctypes.c_void_p
+    return factory(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint,
+                   ctypes.c_size_t, ctypes.c_ssize_t)
+
+
+_WNDPROC = _wndproc_type()
+
+
+class TrayIcon:
+    """Значок в системном трее Windows через Win32 (без зависимостей)."""
+
+    WM_CLOSE = 0x0010
+    WM_DESTROY = 0x0002
+    WM_NULL = 0x0000
+    WM_APP = 0x8000
+    WM_LBUTTONUP = 0x0202
+    WM_LBUTTONDBLCLK = 0x0203
+    WM_RBUTTONUP = 0x0205
+    NIM_ADD = 0x00000000
+    NIM_DELETE = 0x00000002
+    NIF_MESSAGE = 0x00000001
+    NIF_ICON = 0x00000002
+    NIF_TIP = 0x00000004
+    MF_STRING = 0x00000000
+    MF_SEPARATOR = 0x00000800
+    TPM_RIGHTBUTTON = 0x0002
+    TPM_NONOTIFY = 0x0080
+    TPM_RETURNCMD = 0x0100
+
+    def __init__(self, on_show, on_exit, tooltip=APP_NAME):
+        self._on_show = on_show
+        self._on_exit = on_exit
+        self._tooltip = (str(tooltip or APP_NAME))[:127]
+        self._callback_msg = self.WM_APP + 1
+        self._thread = None
+        self._ready = threading.Event()
+        self._hwnd = None
+        self._nid = None
+        self._icon = None
+        self._own_icon = False
+        self._wndproc_ref = None
+        self._ok = False
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return True
+        try:
+            _win32()
+        except Exception:
+            return False
+        self._ready.clear()
+        self._ok = False
+        self._thread = threading.Thread(target=self._run,
+                                        name="HiByPlayerTray", daemon=True)
+        self._thread.start()
+        self._ready.wait(2.0)
+        return self._ok
+
+    def stop(self):
+        hwnd = self._hwnd
+        thread = self._thread
+        if hwnd:
+            try:
+                _win32().PostMessageW(ctypes.c_void_p(hwnd), self.WM_CLOSE,
+                                      0, 0)
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive() \
+                and thread is not threading.current_thread():
+            thread.join(timeout=1.5)
+        self._thread = None
+        self._hwnd = None
+        self._ok = False
+
+    def _fire(self, callback):
+        try:
+            if callable(callback):
+                callback()
+        except Exception:
+            pass
+
+    def _spawn(self, callback):
+        threading.Thread(target=self._fire, args=(callback,), daemon=True,
+                         name="HiByPlayerTrayAction").start()
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        user32 = _win32()
+        try:
+            if msg == self._callback_msg:
+                event = int(lparam) & 0xFFFF
+                if event in (self.WM_LBUTTONUP, self.WM_LBUTTONDBLCLK):
+                    self._spawn(self._on_show)
+                elif event == self.WM_RBUTTONUP:
+                    self._show_menu(hwnd)
+                return 0
+            if msg in (self.WM_CLOSE, self.WM_DESTROY):
+                # WM_CLOSE только останавливает цикл: окно и значок убирает
+                # finally, пока hwnd ещё действителен для NIM_DELETE.
+                user32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            pass
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _show_menu(self, hwnd):
+        user32 = _win32()
+        menu = user32.CreatePopupMenu()
+        if not menu:
+            return
+        try:
+            user32.AppendMenuW(menu, self.MF_STRING, 1, "Открыть HiByPlayer")
+            user32.AppendMenuW(menu, self.MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(menu, self.MF_STRING, 2, "Выход")
+            pt = _Point()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.SetForegroundWindow(hwnd)
+            cmd = user32.TrackPopupMenu(
+                menu, self.TPM_RETURNCMD | self.TPM_RIGHTBUTTON
+                | self.TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, None)
+            user32.PostMessageW(hwnd, self.WM_NULL, 0, 0)
+            if cmd == 1:
+                self._spawn(self._on_show)
+            elif cmd == 2:
+                self._spawn(self._on_exit)
+        finally:
+            user32.DestroyMenu(menu)
+
+    def _load_icon(self, user32):
+        try:
+            path = icon_path()
+            if path.is_file():
+                handle = user32.LoadImageW(None, str(path), 1, 0, 0,
+                                           0x10 | 0x40)  # IMAGE_ICON, FROMFILE
+                if handle:
+                    self._own_icon = True
+                    return handle
+        except Exception:
+            pass
+        try:
+            return user32.LoadIconW(None, ctypes.c_void_p(32512))
+        except Exception:
+            return None
+
+    def _run(self):
+        user32 = _win32()
+        shell32 = ctypes.windll.shell32
+        shell32.Shell_NotifyIconW.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        shell32.Shell_NotifyIconW.restype = ctypes.c_bool
+        hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
+        cls_name = "HiByPlayerTray_%d_%x" % (os.getpid(), id(self))
+        self._wndproc_ref = _WNDPROC(self._wndproc)
+        wc = _WNDCLASSW()
+        wc.lpfnWndProc = ctypes.cast(self._wndproc_ref, ctypes.c_void_p)
+        wc.hInstance = hinst
+        wc.lpszClassName = cls_name
+        hwnd = None
+        try:
+            atom = user32.RegisterClassW(ctypes.byref(wc))
+            if not atom:
+                return
+            hwnd = user32.CreateWindowExW(0, cls_name, APP_NAME, 0,
+                                          0, 0, 0, 0, None, None, hinst, None)
+            if not hwnd:
+                return
+            self._hwnd = hwnd
+            icon = self._icon = self._load_icon(user32)
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            nid.uFlags = self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP
+            nid.uCallbackMessage = self._callback_msg
+            nid.hIcon = icon
+            nid.szTip = self._tooltip
+            if not shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(nid)):
+                return
+            self._nid = nid
+            self._ok = True
+            self._ready.set()
+            msg = _MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            pass
+        finally:
+            try:
+                if self._nid is not None:
+                    shell32.Shell_NotifyIconW(self.NIM_DELETE,
+                                              ctypes.byref(self._nid))
+            except Exception:
+                pass
+            self._nid = None
+            self._ok = False
+            self._hwnd = None
+            if self._icon:
+                try:
+                    if self._own_icon:
+                        user32.DestroyIcon(ctypes.c_void_p(self._icon))
+                except Exception:
+                    pass
+            self._icon = None
+            self._own_icon = False
+            if hwnd:
+                try:
+                    user32.DestroyWindow(ctypes.c_void_p(hwnd))
+                except Exception:
+                    pass
+            try:
+                user32.UnregisterClassW(cls_name, hinst)
+            except Exception:
+                pass
+            self._ready.set()
 
 
 class WindowApi:
@@ -355,6 +860,8 @@ class WindowApi:
         self._maximized = False
         self._restore_bounds = None
         self._dragging = threading.Lock()
+        self._tray_sync = None
+        self._close_handler = None
 
     def _bind(self, window):
         self._window = window
@@ -429,6 +936,75 @@ class WindowApi:
     def minimize(self):
         if self._window:
             self._window.minimize()
+
+    def hide_window(self):
+        hwnd = self._hwnd()
+        if hwnd:
+            _win32().ShowWindow(ctypes.c_void_p(hwnd), 0)   # SW_HIDE
+            return True
+        window = self._window
+        hide = getattr(window, "hide", None) if window is not None else None
+        if callable(hide):
+            try:
+                hide()
+                return True
+            except Exception:
+                pass
+        return False
+
+    def show_window(self):
+        window = self._window
+        show = getattr(window, "show", None) if window is not None else None
+        if callable(show):
+            try:
+                show()
+            except Exception:
+                pass
+        hwnd = self._hwnd()
+        if hwnd:
+            user32 = _win32()
+            handle = ctypes.c_void_p(hwnd)
+            user32.ShowWindow(handle, 9 if user32.IsIconic(handle) else 5)
+            user32.SetForegroundWindow(handle)
+            return True
+        return callable(show)
+
+    # ---- настройки оболочки и лог ----
+    def get_settings(self):
+        return settings_snapshot()
+
+    def set_setting(self, name, value):
+        key = str(name or "")
+        if isinstance(value, str):
+            value = value.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            value = bool(value)
+        if key == "tray":
+            settings = load_settings()
+            settings["tray"] = value
+            if not save_settings(settings):
+                return {"ok": False, "error": "Не удалось сохранить настройку"}
+            sync = getattr(self, "_tray_sync", None)
+            if callable(sync):
+                try:
+                    sync()
+                except Exception:
+                    pass
+            return settings_snapshot()
+        if key == "autostart":
+            if not set_autostart(value):
+                return {"ok": False, "error": "Не удалось изменить автозапуск"}
+            return settings_snapshot()
+        return {"ok": False, "error": "Неизвестная настройка"}
+
+    def open_log(self):
+        return open_log_file()
+
+    def open_log_folder(self):
+        return open_log_folder()
+
+    def clear_log(self):
+        return clear_log_file()
 
     def toggle_maximize(self):
         hwnd = self._hwnd()
@@ -518,11 +1094,18 @@ class WindowApi:
             self._dragging.release()
 
     def close(self):
+        handler = getattr(self, "_close_handler", None)
+        if callable(handler):
+            try:
+                if handler():
+                    return
+            except Exception:
+                pass
         if self._window:
             self._window.destroy()
 
 
-def open_window(webview, url, debug):
+def open_window(webview, url, debug, minimized=False):
     storage = data_dir() / "webview"
     storage.mkdir(parents=True, exist_ok=True)
     api = WindowApi()
@@ -532,13 +1115,19 @@ def open_window(webview, url, debug):
         bounds = None
     x, y, width, height = bounds if bounds else (None, None, 1280, 820)
     maximized = bool(saved.get("maximized"))
-    window = webview.create_window(
-        APP_NAME, url + ("&" if "?" in url else "?") + "shell=1",
+    options = dict(
         x=x, y=y, width=width, height=height, min_size=(520, 480),
         frameless=True, easy_drag=False, resizable=True,
         background_color=system_background(), js_api=api)
+    if minimized:
+        options["hidden"] = True
+    window = webview.create_window(
+        APP_NAME, url + ("&" if "?" in url else "?") + "shell=1",
+        **options)
     api._bind(window)
-    state = {"shown": False, "applied": False, "loaded": False}
+    state = {"shown": False, "applied": False, "loaded": False,
+             "quitting": False, "revealed": not minimized,
+             "tray": None, "tray_on": bool(tray_enabled())}
 
     def sync_js_maximized():
         """Сообщить странице состояние окна (кнопка и класс maximized)."""
@@ -566,7 +1155,85 @@ def open_window(webview, url, debug):
             api.apply_bounds(bounds)
         sync_js_maximized()
 
+    def quit_app():
+        """Выход из меню трея: закрываем окно без сворачивания."""
+        state["quitting"] = True
+        tray = state.get("tray")
+        state["tray"] = None
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+        try:
+            window.destroy()
+        except Exception:
+            # Окно ещё не показывалось (старт в трей) — закрываем через Win32.
+            hwnd = None
+            getter = getattr(api, "_hwnd", None)
+            if callable(getter):
+                try:
+                    hwnd = getter()
+                except Exception:
+                    hwnd = None
+            if hwnd:
+                try:
+                    _win32().PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, 0)
+                except Exception:
+                    pass
+
+    def sync_tray():
+        state["tray_on"] = bool(tray_enabled())
+        want = bool(state["tray_on"]
+                    or (minimized and not state["revealed"]))
+        tray = state["tray"]
+        if want and tray is None:
+            tray = TrayIcon(on_show=reveal, on_exit=quit_app, tooltip=APP_NAME)
+            if tray.start():
+                state["tray"] = tray
+        elif not want and tray is not None:
+            state["tray"] = None
+            try:
+                tray.stop()
+            except Exception:
+                pass
+
+    def reveal():
+        """Показать окно из трея и применить отложенную геометрию."""
+        if state["quitting"]:
+            return
+        state["revealed"] = True
+        if (bounds or maximized) and not state["applied"]:
+            apply_saved_bounds()
+        state["shown"] = True
+        sync_tray()
+        show = getattr(api, "show_window", None)
+        if callable(show):
+            try:
+                show()
+            except Exception:
+                pass
+
+    def request_close():
+        """Кнопка X или Alt+F4: при включённом трее прячем окно."""
+        if state["quitting"] or not state["tray_on"]:
+            return False
+        if state["tray"] is None:
+            return False
+        hide = getattr(api, "hide_window", None)
+        if not callable(hide):
+            return False
+        try:
+            return bool(hide())
+        except Exception:
+            return False
+
+    api._tray_sync = sync_tray
+    api._close_handler = request_close
+
     def on_shown():
+        if minimized and not state["revealed"]:
+            return
         state["shown"] = True
         if bounds or maximized:
             apply_saved_bounds()
@@ -579,6 +1246,9 @@ def open_window(webview, url, debug):
         sync_js_maximized()
 
     def on_closing():
+        if request_close():
+            # Свернули в трей — закрытие окна отменяем (False в pywebview).
+            return False
         # Сохраняем геометрию только у реально показанного окна; возвращаем
         # None, чтобы не отменять закрытие (False в pywebview его отменяет).
         if state["shown"]:
@@ -588,14 +1258,30 @@ def open_window(webview, url, debug):
     window.events.shown += on_shown
     window.events.loaded += on_loaded
     window.events.closing += on_closing
-    webview.start(debug=debug, private_mode=False, storage_path=str(storage))
+    events = window.events
+    if hasattr(events, "before_show"):
+        events.before_show += sync_tray
+    else:
+        sync_tray()                 # тестовые окна без before_show
+    try:
+        webview.start(debug=debug, private_mode=False,
+                      storage_path=str(storage))
+    finally:
+        tray = state.get("tray")
+        state["tray"] = None
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
 
 
-def run(debug=False):
+def run(debug=False, minimized=False):
     import webview
 
     if bridge_alive(DEFAULT_PORT):        # уже запущенный мост не трогаем
-        open_window(webview, "http://127.0.0.1:%d/" % DEFAULT_PORT, debug)
+        open_window(webview, "http://127.0.0.1:%d/" % DEFAULT_PORT, debug,
+                    minimized)
         return 0
 
     lock = acquire_instance_lock()
@@ -605,7 +1291,7 @@ def run(debug=False):
         # bridge.json и пробуем перехватить блокировку, если он завершился.
         url = running_bridge_url()
         if url:
-            open_window(webview, url, debug)
+            open_window(webview, url, debug, minimized)
             return 0
         lock = acquire_instance_lock()
         if lock is not None:
@@ -623,7 +1309,7 @@ def run(debug=False):
         if not wait_ready(port):
             raise RuntimeError("мост не ответил на 127.0.0.1:%d" % port)
         write_bridge_info(port)           # Stream Deck ищет мост по этому файлу
-        open_window(webview, "http://127.0.0.1:%d/" % port, debug)
+        open_window(webview, "http://127.0.0.1:%d/" % port, debug, minimized)
     finally:
         try:
             if port is not None:
@@ -668,6 +1354,8 @@ def main(argv=None):
     parser.add_argument("--smoke-test", action="store_true",
                         help="проверить мост и статику без окна")
     parser.add_argument("--debug", action="store_true", help="отладка WebView")
+    parser.add_argument("--minimized", action="store_true",
+                        help="запустить свёрнутым в системный трей")
     args = parser.parse_args(argv)
 
     setup_environment(smoke=args.smoke_test)
@@ -680,7 +1368,7 @@ def main(argv=None):
 
     setup_logging()
     try:
-        return run(debug=args.debug)
+        return run(debug=args.debug, minimized=args.minimized)
     except Exception as e:
         show_error("Не удалось запустить HiByPlayer.\n\n%s\n\nЛог: %s"
                    % (e, data_dir() / "app.log"))
