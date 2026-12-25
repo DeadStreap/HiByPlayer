@@ -1,6 +1,8 @@
 import ctypes
+import http.client
 import json
 import os
+import socket
 import struct
 import sys
 import tempfile
@@ -940,8 +942,70 @@ class ServerTests(unittest.TestCase):
         try:
             self.assertEqual(srv.server_address[0], "127.0.0.1")
             self.assertGreater(srv.server_address[1], 0)
+            self.assertIsInstance(srv, server.BoundedThreadingHTTPServer)
+            self.assertGreater(srv.max_threads, server.Hub.MAX_CLIENTS)
         finally:
             srv.server_close()
+
+    def test_host_allowlist_blocks_dns_rebinding_names(self):
+        self.assertTrue(server._host_header_allowed(
+            "127.0.0.1:8080", "127.0.0.1"))
+        self.assertTrue(server._host_header_allowed(
+            "localhost:%d" % 8080, "127.0.0.1"))
+        self.assertTrue(server._host_header_allowed(
+            "[::1]:8080", "::1"))
+        self.assertFalse(server._host_header_allowed(
+            "evil.example:8080", "127.0.0.1"))
+        self.assertFalse(server._host_header_allowed(
+            "127.0.0.1.evil.example", "127.0.0.1"))
+        self.assertFalse(server._host_header_allowed(
+            "192.168.1.5:8080", "127.0.0.1"))
+        self.assertTrue(server._host_header_allowed(
+            "192.168.1.5:8080", "0.0.0.0"))
+        self.assertFalse(server._host_header_allowed(
+            "evil.example:8080", "0.0.0.0"))
+        self.assertFalse(server._host_header_allowed("", "127.0.0.1"))
+        self.assertFalse(server._host_header_allowed(None, "127.0.0.1"))
+        with mock.patch.object(server, "EXTRA_HOST_NAMES",
+                               frozenset({"player.local"})):
+            self.assertTrue(server._host_header_allowed(
+                "player.local:8080", "127.0.0.1"))
+
+    def test_host_port_parser_and_player_target_validation(self):
+        self.assertEqual(server.split_host_port("192.168.1.5:4001"),
+                         ("192.168.1.5", 4001))
+        self.assertEqual(server.split_host_port("[fe80::1]:4002"),
+                         ("fe80::1", 4002))
+        self.assertEqual(server.split_host_port("hiby", 4001),
+                         ("hiby", 4001))
+        for bad in ("", "host:", "host:0", "host:70000", "host:abc",
+                    "a b:4001", "http://host", "::1", "[::1]:"):
+            with self.assertRaises(ValueError):
+                server.split_host_port(bad)
+        for bad in ("8.8.8.8", "8.8.8.8:4001", "0.0.0.0", "224.0.0.1",
+                    "example.com:4001", "bad_host"):
+            with self.assertRaises(ValueError):
+                server.validate_player_host(bad)
+        for good in ("127.0.0.1", "192.168.1.42:4001", "localhost",
+                     "hiby-player", "player.local:4002",
+                     "[fe80::1]:4001", "[::1]"):
+            self.assertEqual(server.validate_player_host(good), good)
+
+
+class HubTests(unittest.TestCase):
+    def test_subscribers_are_limited(self):
+        hub = server.Hub()
+        hub.MAX_CLIENTS = 2
+        first = hub.subscribe()
+        second = hub.subscribe()
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertIsNone(hub.subscribe())
+        hub.unsubscribe(first)
+        third = hub.subscribe()
+        self.assertIsNotNone(third)
+        hub.unsubscribe(second)
+        hub.unsubscribe(third)
 
 
 class FakeSock:
@@ -2414,6 +2478,8 @@ class PlayerCoverTests(unittest.TestCase):
                 mock.patch.object(server, "COVERSTORE") as store:
             try:
                 player.request_status(link=link, cover=True)
+                self.assertTrue(wait_until(
+                    lambda: store.save_player_cover.call_count == 1))
             finally:
                 player.link = None
 
@@ -2522,6 +2588,8 @@ class PlayerCoverTests(unittest.TestCase):
                                             snapshot=lambda: {})):
             try:
                 result = player.control("refresh")
+                self.assertTrue(wait_until(
+                    lambda: store.save_player_cover.call_count == 1))
             finally:
                 player.link = None
 
@@ -2555,6 +2623,95 @@ class PlayerCoverTests(unittest.TestCase):
                                   "cover_version": 4})
         self.assertIsNone(player.cover)
         store.save_player_cover.assert_not_called()
+
+    def test_request_status_does_not_wait_for_slow_cover_save(self):
+        player = server.Player(server.Hub())
+        link = object()
+        player.link = link
+        meta = {"title": "Song", "artist": "Artist", "album": "Album"}
+        player.state.update(uuid="u1", meta=meta)
+        player.meta_uuid = "u1"
+        fresh = b"\xff\xd8\xff" + b"T" * 9000
+        started, release = threading.Event(), threading.Event()
+
+        def slow_save(*args, **kwargs):
+            started.set()
+            release.wait(3)
+
+        with mock.patch.object(
+                player, "_read_status",
+                return_value={"uuid": "u1", "meta": meta, "_cover": fresh}), \
+                mock.patch.object(server, "COVERSTORE") as store:
+            store.save_player_cover.side_effect = slow_save
+            try:
+                t0 = time.time()
+                player.request_status(link=link, cover=True)
+                self.assertLess(time.time() - t0, 0.5)
+                self.assertTrue(started.wait(2))
+                release.set()
+                self.assertTrue(wait_until(
+                    lambda: store.save_player_cover.call_count == 1))
+            finally:
+                release.set()
+                player.link = None
+
+        self.assertEqual(player.cover, fresh)
+        self.assertEqual(player.state["cover_version"], 1)
+
+    def test_request_async_coalesces_while_status_in_flight(self):
+        player = server.Player(server.Hub())
+        link = object()
+        player.link = link
+        started, release = threading.Event(), threading.Event()
+        calls = []
+
+        def fake_read(lnk, cover=False):
+            calls.append((lnk, cover))
+            if len(calls) == 1:
+                started.set()
+                release.wait(3)
+            return {}
+
+        try:
+            with mock.patch.object(player, "_read_status", side_effect=fake_read):
+                for _ in range(5):
+                    player.request_refresh()
+                self.assertTrue(started.wait(2))
+                for _ in range(5):
+                    player.request_refresh()
+                release.set()
+                self.assertTrue(wait_until(lambda: len(calls) >= 2))
+                time.sleep(0.05)
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(all(lnk is link for lnk, _ in calls))
+        finally:
+            release.set()
+            player.link = None
+
+    def test_request_refresh_runs_in_background(self):
+        player = server.Player(server.Hub())
+        link = object()
+        player.link = link
+        started, release = threading.Event(), threading.Event()
+        calls = []
+
+        def fake_apply(lnk, cover=False):
+            calls.append((lnk, cover))
+            started.set()
+            release.wait(2)
+
+        try:
+            with mock.patch.object(player, "_apply_status", side_effect=fake_apply):
+                t0 = time.time()
+                player.request_refresh(cover=True)
+                self.assertLess(time.time() - t0, 0.5)
+                self.assertTrue(started.wait(2))
+                release.set()
+                self.assertTrue(wait_until(lambda: len(calls) == 1))
+        finally:
+            release.set()
+            player.link = None
+        self.assertEqual(calls, [(link, True)])
 
 
 class QueueDeviceModeTests(unittest.TestCase):
@@ -3534,6 +3691,95 @@ class LinkLifecycleTests(unittest.TestCase):
         finally:
             link.sock.close()
 
+    def test_rx_survives_handler_errors_and_cleans_up(self):
+        class ScriptedSock:
+            def __init__(self, chunks):
+                self.chunks = list(chunks)
+                self.ready = threading.Event()
+                self.sent = []
+                self.index = 0
+
+            def recv(self, n):
+                if not self.ready.wait(2):
+                    return b""
+                idx = self.index
+                self.index += 1
+                if idx < len(self.chunks):
+                    return self.chunks[idx]
+                return b""
+
+            def sendall(self, data):
+                self.sent.append(data)
+
+            def close(self):
+                self.ready.set()
+
+        def signal(action, value):
+            sig, body = server.encode_args([("u", action), ("u", value)])
+            msg = server.Message(server.MSG_SIGNAL, 1, 1, sig, body)
+            return b"".join(server.frames_for(msg, value))
+
+        sock = ScriptedSock([signal(server.A_VOLUME, 50)
+                             + signal(server.A_VOLUME, 60), b""])
+        link = server.Link(sock)
+        seen, closed_cb = [], threading.Event()
+
+        def on_signal(action, vals):
+            seen.append(vals[0])
+            if vals[0] == 50:
+                raise RuntimeError("сбой обработчика")
+
+        def on_close():
+            closed_cb.set()
+            raise RuntimeError("сбой закрытия")
+
+        link.on_signal = on_signal
+        link.on_close = on_close
+        ev = threading.Event()
+        with link.lock:
+            link.pending[777] = (ev, [])
+        sock.ready.set()
+
+        self.assertTrue(wait_until(lambda: link.closed))
+        self.assertTrue(closed_cb.wait(2))
+        self.assertTrue(ev.is_set())
+        self.assertEqual(link.pending, {})
+        self.assertEqual(seen, [50, 60])
+
+    def test_rx_cleans_up_if_frame_parser_raises(self):
+        class ScriptedSock:
+            def __init__(self):
+                self.ready = threading.Event()
+                self.chunks = [b"x"]
+
+            def recv(self, n):
+                if not self.ready.wait(2):
+                    return b""
+                if self.chunks:
+                    return self.chunks.pop(0)
+                return b""
+
+            def sendall(self, data):
+                pass
+
+            def close(self):
+                self.ready.set()
+
+        sock = ScriptedSock()
+        link = server.Link(sock)
+        closed_cb = threading.Event()
+        link.on_close = closed_cb.set
+        link.reader.feed = mock.Mock(side_effect=RuntimeError("битый поток"))
+        ev = threading.Event()
+        with link.lock:
+            link.pending[888] = (ev, [])
+        sock.ready.set()
+
+        self.assertTrue(wait_until(lambda: link.closed))
+        self.assertTrue(closed_cb.wait(2))
+        self.assertTrue(ev.is_set())
+        self.assertEqual(link.pending, {})
+
 
 class PlayerStateResetTests(unittest.TestCase):
     def test_signal_from_old_link_is_ignored(self):
@@ -3831,6 +4077,148 @@ class HandlerHttpTests(unittest.TestCase):
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8")
             return e.code, json.loads(body) if body else {}
+
+    def raw(self, method, path, headers=None, body=None, timeout=3):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port,
+                                          timeout=timeout)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            r = conn.getresponse()
+            return r.status, r.read()
+        finally:
+            conn.close()
+
+    def test_rejects_foreign_host_header(self):
+        for host in ("evil.example", "evil.example:8080",
+                     "127.0.0.1.evil.example", "", "192.168.1.50"):
+            status, _ = self.raw("GET", "/api/state", {"Host": host})
+            self.assertEqual(status, 403, host)
+        status, _ = self.raw("GET", "/api/state",
+                             {"Host": "localhost:%d" % self.port})
+        self.assertEqual(status, 200)
+
+    def test_api_token_required_when_configured(self):
+        with mock.patch.object(server, "WEB_TOKEN", "s3cret"):
+            status, _ = self.raw("GET", "/api/state")
+            self.assertEqual(status, 401)
+            status, _ = self.raw("GET", "/api/state",
+                                 {"X-HiBy-Token": "s3cret"})
+            self.assertEqual(status, 200)
+            status, _ = self.raw("GET", "/api/state?token=s3cret")
+            self.assertEqual(status, 200)
+            status, _ = self.raw("GET", "/api/state",
+                                 {"Authorization": "Bearer s3cret"})
+            self.assertEqual(status, 200)
+            # Статическая страница грузится без токена, чтобы UI мог его спросить.
+            status, body = self.raw("GET", "/")
+            self.assertEqual(status, 200)
+            self.assertIn(b"<html", body.lower())
+            headers = {"Content-Type": "application/json",
+                       "Origin": "http://127.0.0.1:%d" % self.port}
+            status, _ = self.raw("POST", "/api/queue", headers,
+                                 b'{"action":"bogus"}')
+            self.assertEqual(status, 401)
+            headers["X-HiBy-Token"] = "s3cret"
+            status, _ = self.raw("POST", "/api/queue", headers,
+                                 b'{"action":"bogus"}')
+            self.assertEqual(status, 400)
+
+    def test_post_rejects_null_and_port_mismatched_origin(self):
+        headers = {"Content-Type": "application/json"}
+        status, _ = self.raw("POST", "/api/queue",
+                             dict(headers, Origin="null"),
+                             b'{"action":"bogus"}')
+        self.assertEqual(status, 403)
+        status, _ = self.raw("POST", "/api/queue",
+                             dict(headers,
+                                  Origin="http://127.0.0.1:%d" % (self.port + 1)),
+                             b'{"action":"bogus"}')
+        self.assertEqual(status, 403)
+
+    def test_connect_rejects_nonlocal_or_malformed_targets(self):
+        origin = "http://127.0.0.1:%d" % self.port
+        for host in ("http://evil", "8.8.8.8", "8.8.8.8:4001",
+                     "127.0.0.1:99999", "127.0.0.1:", "example.com:4001",
+                     "::1", "0.0.0.0", "224.0.0.1", "127.0.0.1:abc"):
+            code, body = self.post(
+                "/api/connect", json.dumps({"host": host}).encode("utf-8"),
+                {"Content-Type": "application/json", "Origin": origin})
+            self.assertEqual(code, 400, host)
+            self.assertIn("error", body)
+        with mock.patch.object(server.PLAYER, "connect",
+                               return_value=True) as connect:
+            code, body = self.post(
+                "/api/connect", b'{"host":"127.0.0.1:44001"}',
+                {"Content-Type": "application/json", "Origin": origin})
+        self.assertEqual(code, 200)
+        connect.assert_called_once_with("127.0.0.1:44001")
+
+    def test_body_read_times_out_for_slow_client(self):
+        with mock.patch.object(server, "HTTP_BODY_TIMEOUT", 0.15):
+            sock = socket.create_connection(("127.0.0.1", self.port),
+                                            timeout=2)
+            try:
+                sock.sendall(
+                    ("POST /api/queue HTTP/1.1\r\n"
+                     "Host: 127.0.0.1:%d\r\n"
+                     "Content-Type: application/json\r\n"
+                     "Content-Length: 10\r\n\r\n{" % self.port).encode())
+                data = b""
+                while b"\r\n" not in data:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                self.assertTrue(data.startswith(b"HTTP/1.1 400"), data)
+            finally:
+                sock.close()
+
+    def test_oversized_content_length_rejected_quickly(self):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=2)
+        try:
+            sock.sendall(
+                ("POST /api/queue HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%d\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %d\r\n\r\n"
+                 % (self.port, server.MAX_BODY + 1)).encode())
+            data = b""
+            while b"\r\n" not in data:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            self.assertTrue(data.startswith(b"HTTP/1.1 400"), data)
+        finally:
+            sock.close()
+
+    def test_503_when_connection_slots_are_exhausted(self):
+        srv = server.make_server(0, "127.0.0.1")
+        port = srv.server_address[1]
+        srv._slots = threading.BoundedSemaphore(1)
+        srv._slots.acquire()
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+            try:
+                sock.sendall(
+                    ("GET /api/state HTTP/1.1\r\n"
+                     "Host: 127.0.0.1:%d\r\n"
+                     "Connection: close\r\n\r\n" % port).encode())
+                data = b""
+                while b"\r\n" not in data:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                self.assertTrue(data.startswith(b"HTTP/1.1 503"), data)
+            finally:
+                sock.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv._slots.release()
 
     def test_post_requires_json_content_type(self):
         code, body = self.post("/api/queue", b'{"action":"bogus"}',

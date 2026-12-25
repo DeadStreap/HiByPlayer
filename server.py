@@ -9,8 +9,8 @@ HiByLink Web Remote — мост «браузер ⇄ HiBy-плеер».
 
 Запуск:  python server.py            # интерфейс на http://localhost:8080
 Переменные окружения:
-  WEB_PORT=8080  WEB_BIND=127.0.0.1  HIBY_HOST=192.168.x.x[:порт]
-  HIBY_AUTO_RECONNECT=1  HIBY_DISCOVERY=1  HIBY_VERBOSE=0
+  WEB_PORT=8080  WEB_BIND=127.0.0.1  WEB_TOKEN=  HIBY_HOST=192.168.x.x[:порт]
+  HIBY_ALLOWED_HOSTS=  HIBY_AUTO_RECONNECT=1  HIBY_DISCOVERY=1  HIBY_VERBOSE=0
 
 Формат протокола восстановлен сообществом; первоисточник фактов —
 исследование geceo/hiby-remote-control (PROTOCOL.md), реализация здесь своя.
@@ -35,6 +35,8 @@ API (JSON, если не указано иное):
   POST /api/favorite   {"uuid": "...", "value": true|false}
 """
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import queue
@@ -60,6 +62,7 @@ FRAME_MAGIC = 0x5AA5AA55    # в памяти: 55 AA A5 5A
 FRAME_VERSION = 0x0100
 FRAME_HDR = 24
 FRAME_MAX_BODY = 0x7D8      # 2008 байт полезной нагрузки в кадре
+LINK_SOCK_TIMEOUT = 30.0    # предел одной блокирующей операции send/recv
 
 MSG_MAGIC = 0xA5A5
 MSG_ENDIAN = 0x6C           # 'l' — little endian, как в D-Bus
@@ -109,6 +112,75 @@ A_LIST_ITEMS = aid(SVC_MEDIA_LIST, 0x1302)      # s uri, u start, u end (вкл.
 A_LIST_LISTS = aid(SVC_MEDIA_LIST, 0x1303)
 A_META_GET = aid(SVC_MEDIA_LIST, 0x1304)        # s uri, s uuid
 A_TRACK_INFO = aid(SVC_MEDIA_LIST, 0x1305)      # s dir, s file
+
+_LOCAL_HOST_SUFFIXES = (".local", ".lan", ".home", ".internal",
+                        ".localdomain")
+
+
+def split_host_port(value, default_port=None):
+    """Разобрать «host[:port]» / «[IPv6]:port» → (host, port|None)."""
+    if not isinstance(value, str):
+        raise ValueError("неверный адрес")
+    value = value.strip()
+    if not value or len(value) > 255:
+        raise ValueError("неверный адрес")
+    if any(ord(ch) < 0x21 or ch in "/\\@?#" for ch in value):
+        raise ValueError("неверный адрес")
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            raise ValueError("неверный адрес")
+        name, rest = value[1:end], value[end + 1:]
+        if rest and not rest.startswith(":"):
+            raise ValueError("неверный адрес")
+        port_text = rest[1:] if rest else ""
+        had_colon = bool(rest)
+        try:
+            ipaddress.IPv6Address(name)
+        except ValueError:
+            raise ValueError("неверный IPv6-адрес")
+    else:
+        had_colon = ":" in value
+        if value.count(":") > 1:
+            raise ValueError("неверный адрес")
+        name, _, port_text = value.partition(":")
+        if not name:
+            raise ValueError("неверный адрес")
+    if had_colon:
+        if not port_text or not port_text.isdigit():
+            raise ValueError("неверный порт")
+        port = int(port_text)
+        if not (1 <= port <= 65535):
+            raise ValueError("неверный порт")
+    else:
+        port = default_port
+    return name, port
+
+
+def validate_player_host(value):
+    """Проверить адрес плеера для ручного подключения (локальная сеть)."""
+    name, _port = split_host_port(value, WIFI_PORT)
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        host = name.rstrip(".").lower()
+        if not host or len(host) > 253:
+            raise ValueError("неверный адрес плеера")
+        labels = host.split(".")
+        if any(not re.fullmatch(
+                r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+               for label in labels):
+            raise ValueError("неверный адрес плеера")
+        if len(labels) > 1 and not host.endswith(_LOCAL_HOST_SUFFIXES):
+            raise ValueError("адрес плеера должен быть в локальной сети")
+    else:
+        if (ip.is_unspecified or ip.is_multicast
+                or (ip.is_reserved and not ip.is_loopback)
+                or (ip.is_global and not ip.is_private
+                    and not ip.is_link_local)):
+            raise ValueError("недопустимый адрес плеера")
+    return value.strip()
+
 
 DEV_INFO_ACTIONS = (                            # (ключ состояния, action_id)
     ("manufacturer", aid(SVC_DEV_INFO, 0x1001)),
@@ -673,33 +745,54 @@ class Link:
         threading.Thread(target=self._rx, daemon=True).start()
 
     def _rx(self):
-        while True:
-            try:
-                data = self.sock.recv(65536)
-            except OSError:
-                break
-            if not data:
-                log("! плеер закрыл соединение")
-                break
-            for m in self.reader.feed(data):
-                self._dispatch(m)
-        self.closed = True
-        with self.lock:
-            pending = list(self.pending.values())
-            self.pending.clear()
-        for ev, _slot in pending:
-            ev.set()
-        if self.on_close:
-            self.on_close()
+        try:
+            while True:
+                try:
+                    data = self.sock.recv(65536)
+                except (socket.timeout, TimeoutError):
+                    continue                    # плановый таймаут сокета
+                except OSError:
+                    break
+                if not data:
+                    log("! плеер закрыл соединение")
+                    break
+                try:
+                    messages = self.reader.feed(data)
+                except Exception as e:
+                    log("! ошибка разбора потока кадров:", e)
+                    break
+                for m in messages:
+                    try:
+                        self._dispatch(m)
+                    except Exception as e:
+                        # Сбой одного обработчика не должен ронять приём:
+                        # иначе соединение останется «живым» без ответов.
+                        log("! ошибка обработки сообщения:", e)
+        finally:
+            self.closed = True
+            with self.lock:
+                pending = list(self.pending.values())
+                self.pending.clear()
+            for ev, _slot in pending:
+                ev.set()
+            callback = self.on_close
+            if callback is not None:
+                try:
+                    callback()
+                except Exception as e:
+                    log("! ошибка обработки закрытия соединения:", e)
 
     def _dispatch(self, m):
         args = m.args()
         if self.verbose:
             log("<<", m.type, m.id, m.sig, args)
-        if m.type == MSG_RETURN and m.id in self.pending:
-            _ev, slot = self.pending.pop(m.id)
-            slot.append((args, m.sig))
-            _ev.set()
+        if m.type == MSG_RETURN:
+            with self.lock:
+                entry = self.pending.pop(m.id, None)
+            if entry is not None:
+                ev, slot = entry
+                slot.append((args, m.sig))
+                ev.set()
         elif m.type == MSG_SIGNAL and args and self.on_signal:
             action = args[0]
             self.on_signal(action, args[1:])
@@ -1574,6 +1667,8 @@ class CoverStore:
 class Hub:
     """Fan-out снапшотов состояния подписчикам SSE."""
 
+    MAX_CLIENTS = 64
+
     def __init__(self):
         self.clients = set()
         self.lock = threading.Lock()
@@ -1581,6 +1676,8 @@ class Hub:
     def subscribe(self):
         q = queue.Queue(maxsize=50)
         with self.lock:
+            if len(self.clients) >= self.MAX_CLIENTS:
+                return None
             self.clients.add(q)
         return q
 
@@ -2444,7 +2541,6 @@ class Player:
     def __init__(self, hub, default_host=None, auto_reconnect=True, verbose=False):
         self.hub = hub
         self.lock = threading.RLock()
-        self.status_lock = threading.Lock()
         self._connect_lock = threading.Lock()   # сериализация пользовательских connect()
         self._open_lock = threading.Lock()      # одновременно открываем только один сокет
         self.link = None
@@ -2459,6 +2555,12 @@ class Player:
         self._cover_req_at = 0.0     # троттлинг повторных запросов обложки
         self._cover_req_pending = False
         self._cover_req_gen = 0
+        self._status_cv = threading.Condition()
+        self._status_plain_pending = False
+        self._status_plain_cover = False
+        self._status_plain_due = 0.0
+        self._status_cover_gen = 0
+        self._status_cover_due = 0.0
         self.cover_save_lock = threading.Lock()   # порядок записи обложек в кеш
         self._cover_save_event = threading.Event()
         self._cover_save_thread = None
@@ -2469,7 +2571,10 @@ class Player:
         self.auto_reconnect = auto_reconnect
         self.verbose = verbose
         self._queue_sync_at = 0.0
-        threading.Thread(target=self._worker, daemon=True).start()
+        threading.Thread(target=self._worker, daemon=True,
+                         name="hiby-worker").start()
+        threading.Thread(target=self._status_worker, daemon=True,
+                         name="hiby-status").start()
 
     def _save_current_cover(self):
         """Сохранить в кеш только актуальную подтверждённую обложку.
@@ -2622,11 +2727,11 @@ class Player:
             return False
         sock = link = None
         self._update(connecting=True, error=None)
-        name, _, port = host.partition(":")
         try:
-            sock = socket.create_connection((name, int(port or WIFI_PORT)), timeout=4)
+            name, port = split_host_port(host, WIFI_PORT)
+            sock = socket.create_connection((name, port), timeout=4)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            sock.settimeout(None)
+            sock.settimeout(LINK_SOCK_TIMEOUT)
             link = Link(sock, verbose=self.verbose)
             link.on_signal = (lambda action, vals, l=link:
                               self._on_signal(l, action, vals))
@@ -2798,84 +2903,91 @@ class Player:
         return changes
 
     def request_status(self, link=None, cover=False):
+        """Синхронно обновить состояние (для стадии подключения и ручного
+        «Обновить»). Фоновые обновления идут через _status_worker."""
         link = link or self.link
         if not link:
             return
-        with self.status_lock:
-            with self.lock:
-                uuid_epoch = self._uuid_epoch
-                meta_epoch = self._meta_epoch
-                cover_epoch = self._cover_epoch
-            changes = self._read_status(link, cover)
-            if not changes:
+        self._apply_status(link, cover=cover)
+
+    def _apply_status(self, link, cover=False):
+        """Прочитать статус и применить его с проверкой эпох.
+
+        Сетевые вызовы не удерживают общий lock: сигналы и другие чтения
+        могут идти параллельно, а устаревшие ответы отсекаются эпохами."""
+        with self.lock:
+            uuid_epoch = self._uuid_epoch
+            meta_epoch = self._meta_epoch
+            cover_epoch = self._cover_epoch
+        changes = self._read_status(link, cover)
+        if not changes:
+            return
+        if "progress" in changes:
+            changes["progress_at"] = time.time()
+        art = changes.pop("_cover", None)
+        if is_blank_cover(art):      # заглушка вместо обложки
+            art = None
+        applied_meta = None
+        need_save = False
+        with self.lock:
+            if self.link is not link:   # за время запроса переподключились
                 return
-            if "progress" in changes:
-                changes["progress_at"] = time.time()
-            art = changes.pop("_cover", None)
-            if is_blank_cover(art):      # заглушка вместо обложки
+            old_uuid = self.state.get("uuid")
+            # Сигнал, пришедший во время GET, свежее ответа: не откатываем
+            # трек/теги и не привязываем обложку к разъехавшимся данным.
+            if (self._uuid_epoch != uuid_epoch
+                    and changes.get("uuid") != self.state.get("uuid")):
+                changes.pop("uuid", None)
+                changes.pop("meta", None)
                 art = None
-            applied_meta = None
-            need_save = False
-            with self.lock:
-                if self.link is not link:   # за время запроса переподключились
-                    return
-                old_uuid = self.state.get("uuid")
-                # Сигнал, пришедший во время GET, свежее ответа: не откатываем
-                # трек/теги и не привязываем обложку к разъехавшимся данным.
-                if (self._uuid_epoch != uuid_epoch
-                        and changes.get("uuid") != self.state.get("uuid")):
-                    changes.pop("uuid", None)
-                    changes.pop("meta", None)
-                    art = None
-                elif (self._meta_epoch != meta_epoch
-                      and meta_identity(changes.get("meta"))
-                      != meta_identity(self.state.get("meta"))):
-                    changes.pop("meta", None)
-                    art = None
-                if art and self._cover_epoch != cover_epoch:
-                    art = None           # сигнал с более свежей обложкой уже пришёл
-                uuid_in = changes.get("uuid")
-                uuid_changed = ("uuid" in changes
-                                and changes["uuid"] != old_uuid)
-                if uuid_changed:
-                    self._uuid_epoch += 1
-                    if "meta" not in changes:
-                        # Нет тегов нового трека в этом же ответе — не оставляем
-                        # старые название/исполнителя/длительность.
-                        changes["meta"] = None
-                    changes.setdefault("progress", 0)
-                    changes["progress_at"] = time.time()
-                    changes["play_error"] = None
-                if ("meta" in changes
-                        and changes["meta"] != self.state.get("meta")):
-                    self._meta_epoch += 1
-                self.state.update(changes)
-                if "meta" in changes:
-                    self.meta_uuid = self.state.get("uuid")
-                    if isinstance(changes["meta"], dict):
-                        applied_meta = dict(changes["meta"])
-                    need_save = True
-                elif uuid_changed:
-                    self.meta_uuid = None
-                if art:
-                    self.cover = art
-                    self.cover_uuid = self.state.get("uuid")
-                    self._cover_epoch += 1
-                    self.state["cover_version"] += 1
-                    need_save = True
-            if applied_meta:
-                COVERSTORE.learn(applied_meta.get("album"),
-                                 applied_meta.get("artist"))
-                COVERSTORE.learn_song(applied_meta.get("title"),
-                                      applied_meta.get("artist"))
-            if need_save:
-                # Пришла обложка или обновились теги — сохраняем последнюю
-                # обложку под подтверждёнными тегами этого трека. Порядок
-                # записей гарантирует _save_current_cover.
-                self._save_current_cover()
-            if uuid_in is not None and (uuid_in != old_uuid
-                                        or QUEUE.awaiting_confirm):
-                QUEUE.note_uuid(uuid_in)
+            elif (self._meta_epoch != meta_epoch
+                  and meta_identity(changes.get("meta"))
+                  != meta_identity(self.state.get("meta"))):
+                changes.pop("meta", None)
+                art = None
+            if art and self._cover_epoch != cover_epoch:
+                art = None           # сигнал с более свежей обложкой уже пришёл
+            uuid_in = changes.get("uuid")
+            uuid_changed = ("uuid" in changes
+                            and changes["uuid"] != old_uuid)
+            if uuid_changed:
+                self._uuid_epoch += 1
+                if "meta" not in changes:
+                    # Нет тегов нового трека в этом же ответе — не оставляем
+                    # старые название/исполнителя/длительность.
+                    changes["meta"] = None
+                changes.setdefault("progress", 0)
+                changes["progress_at"] = time.time()
+                changes["play_error"] = None
+            if ("meta" in changes
+                    and changes["meta"] != self.state.get("meta")):
+                self._meta_epoch += 1
+            self.state.update(changes)
+            if "meta" in changes:
+                self.meta_uuid = self.state.get("uuid")
+                if isinstance(changes["meta"], dict):
+                    applied_meta = dict(changes["meta"])
+                need_save = True
+            elif uuid_changed:
+                self.meta_uuid = None
+            if art:
+                self.cover = art
+                self.cover_uuid = self.state.get("uuid")
+                self._cover_epoch += 1
+                self.state["cover_version"] += 1
+                need_save = True
+        if applied_meta:
+            COVERSTORE.learn(applied_meta.get("album"),
+                             applied_meta.get("artist"))
+            COVERSTORE.learn_song(applied_meta.get("title"),
+                                  applied_meta.get("artist"))
+        if need_save:
+            # Пришла обложка или обновились теги — сохраняем последнюю
+            # обложку в фоне, не задерживая ответ и поток приёма.
+            self._queue_cover_save()
+        if uuid_in is not None and (uuid_in != old_uuid
+                                    or QUEUE.awaiting_confirm):
+            QUEUE.note_uuid(uuid_in)
         self.hub.publish(self.snapshot())
 
     def _on_close(self, link):
@@ -3007,6 +3119,7 @@ class Player:
                 self._cover_req_at = now
                 self._cover_req_pending = False
                 self._cover_req_gen += 1
+                gen = self._cover_req_gen
                 delay = 0.0
             elif self._cover_req_pending:
                 return
@@ -3015,30 +3128,78 @@ class Player:
                 self._cover_req_gen += 1
                 gen = self._cover_req_gen
                 delay = wait
-        if delay <= 0:
-            self._request_async(cover=True)
-            return
-        timer = threading.Timer(delay, self._delayed_cover_request, args=(gen,))
-        timer.daemon = True
-        timer.start()
+        self._schedule_cover_status(gen, delay)
 
-    def _delayed_cover_request(self, gen):
-        with self.lock:
-            if gen != self._cover_req_gen:
-                return
-            self._cover_req_pending = False
-            self._cover_req_at = time.time()
-        self._request_async(cover=True)
+    def _schedule_cover_status(self, gen, delay):
+        with self._status_cv:
+            self._status_cover_gen = gen
+            self._status_cover_due = time.monotonic() + max(0.0, delay)
+            self._status_cv.notify()
 
-    def _request_async(self, cover=False):
-        link = self.link
-        if link:
-            threading.Thread(target=self.request_status, args=(link, cover),
-                             daemon=True).start()
+    def _request_async(self, cover=False, delay=0.0):
+        """Поставить фоновое обновление статуса в общую очередь воркера."""
+        with self._status_cv:
+            due = time.monotonic() + max(0.0, delay)
+            if (not self._status_plain_pending
+                    or due < self._status_plain_due):
+                self._status_plain_due = due
+            self._status_plain_pending = True
+            if cover:
+                self._status_plain_cover = True
+            self._status_cv.notify()
 
     def request_refresh(self, cover=False):
         """Фоновый запрос статуса (не блокирует вызывающий поток)."""
         self._request_async(cover=cover)
+
+    def _status_worker(self):
+        """Единственный фоновый поток обновлений статуса.
+
+        Запросы (сигналы, таймеры, ручное обновление) коалесцируются:
+        пока идёт один запрос, все новые схлопываются в один следующий."""
+        while True:
+            plain = plain_cover = False
+            gen = 0
+            with self._status_cv:
+                while True:
+                    now = time.monotonic()
+                    due_plain = (self._status_plain_due
+                                 if self._status_plain_pending else None)
+                    due_cover = (self._status_cover_due
+                                 if self._status_cover_gen else None)
+                    if due_plain is None and due_cover is None:
+                        self._status_cv.wait()
+                        continue
+                    due = min(d for d in (due_plain, due_cover)
+                              if d is not None)
+                    if due > now:
+                        self._status_cv.wait(due - now)
+                        continue
+                    if due_plain is not None and due_plain <= now:
+                        plain = True
+                        plain_cover = self._status_plain_cover
+                        self._status_plain_pending = False
+                        self._status_plain_cover = False
+                    if due_cover is not None and due_cover <= now:
+                        gen = self._status_cover_gen
+                        self._status_cover_gen = 0
+                    break
+            if gen:
+                with self.lock:
+                    if gen == self._cover_req_gen:
+                        self._cover_req_pending = False
+                        self._cover_req_at = time.time()
+                    else:
+                        gen = 0
+            if not plain and not gen:
+                continue
+            link = self.link
+            if not link:
+                continue
+            try:
+                self._apply_status(link, cover=plain_cover or bool(gen))
+            except Exception as e:
+                log("обновление статуса не удалось:", e)
 
     def _worker(self):
         """Одна попытка на старте; переподключение только после успешного сеанса."""
@@ -3064,7 +3225,7 @@ class Player:
                     link.call(A_PROGRESS, wait=0)   # страховка, сигналы идут каждые ~800 мс
                 if now - last_full > 30:
                     last_full = now
-                    self.request_status(link)
+                    self._request_async()
             except OSError as e:
                 log("опрос не удался:", e)
 
@@ -3210,9 +3371,7 @@ class Player:
             self._update(play_state={"play": 1, "pause": 2, "stop": 3}[cmd])
         if cmd in ("next", "prev"):
             # трек сменится не мгновенно: обновим состояние чуть позже
-            timer = threading.Timer(0.6, self.request_status, args=(link, True))
-            timer.daemon = True
-            timer.start()
+            self._request_async(cover=True, delay=0.6)
         return {"ok": r[0] >= 0, "code": r[0]}
 
     def play_item(self, item):
@@ -3351,7 +3510,72 @@ WEB_PORT = int(os.environ.get("WEB_PORT", "8080"))
 # По умолчанию только локальный доступ. Для управления с телефона в LAN
 # запускайте server.py с WEB_BIND=0.0.0.0 (см. README).
 WEB_BIND = os.environ.get("WEB_BIND", "127.0.0.1")
+# Необязательный общий токен для /api/* (заголовок X-HiBy-Token, Bearer или
+# ?token=). Для доступа из LAN рекомендуется задать его вместе с WEB_BIND.
+WEB_TOKEN = os.environ.get("WEB_TOKEN", "").strip()
+# Дополнительные имена хостов через запятую, если открываете пульт не по IP
+# (localhost, IP-литералы и имя этого ПК разрешены и без списка).
+EXTRA_HOST_NAMES = frozenset(
+    name.strip().lower().rstrip(".")
+    for name in os.environ.get("HIBY_ALLOWED_HOSTS", "").split(",")
+    if name.strip())
 MAX_BODY = 1 << 20             # 1 МБ — больше JSON-запросам моста не нужно
+HTTP_IDLE_TIMEOUT = 10.0       # чтение запроса и keep-alive (slowloris)
+HTTP_BODY_TIMEOUT = 10.0       # чтение тела запроса целиком
+BODY_DRAIN_TIMEOUT = 0.5       # чтение тела перед ранним ответом об ошибке
+HTTP_WRITE_TIMEOUT = 10.0      # запись ответа и событий SSE
+SSE_KEEPALIVE = 15.0
+HTTP_MAX_THREADS = 96
+
+
+def _is_loopback_bind(bind):
+    text = str(bind or "").strip().lower()
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def _allowed_host_names():
+    names = {"localhost"}
+    try:
+        host = socket.gethostname().strip().lower().rstrip(".")
+        if host:
+            names.add(host)
+    except OSError:
+        pass
+    names.update(EXTRA_HOST_NAMES)
+    return names
+
+
+def _host_header_allowed(host_header, bind_ip=None):
+    """Проверить Host (и имя из Origin): localhost, IP или белый список.
+
+    Имена хостов из публичного DNS не принимаются: это защищает от DNS
+    rebinding, когда чужой сайт указывает своим именем на IP этого ПК.
+    """
+    try:
+        name, _port = split_host_port(str(host_header or ""), None)
+    except ValueError:
+        return False
+    host = name.lower().rstrip(".")
+    if host in _allowed_host_names():
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    if not bind_ip:
+        return True
+    try:
+        bind = ipaddress.ip_address(str(bind_ip))
+    except ValueError:
+        return False
+    return bind.is_unspecified or addr == bind
 
 
 def _config_path():
@@ -3423,6 +3647,7 @@ threading.Thread(target=_queue_worker, daemon=True).start()
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "HiByWebRemote/1.0"
+    timeout = HTTP_IDLE_TIMEOUT
 
     def log_message(self, fmt, *args):
         if VERBOSE:
@@ -3432,36 +3657,161 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
         if not isinstance(body, (bytes, bytearray)):
             body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        if (getattr(self, "command", "") == "POST"
+                and not getattr(self, "_request_body_consumed", False)):
+            self._discard_body()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         headers = {"Cache-Control": "no-store"}
+        if getattr(self, "close_connection", True):
+            headers["Connection"] = "close"
         headers.update(extra or {})
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
         try:
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except OSError:
             pass
+
+    def _bind_ip(self):
+        try:
+            return str(self.server.server_address[0] or "")
+        except (AttributeError, IndexError, TypeError):
+            return WEB_BIND
+
+    def _authorize(self):
+        """Проверить Host и, если задан WEB_TOKEN, токен для /api/*."""
+        if not _host_header_allowed(self.headers.get("Host"), self._bind_ip()):
+            self.close_connection = True
+            self._send(403, {"error": "недопустимый Host"})
+            return False
+        u = urlparse(self.path)
+        if WEB_TOKEN and u.path.startswith("/api/"):
+            token = self.headers.get("X-HiBy-Token") or ""
+            if not token:
+                vals = parse_qs(u.query, keep_blank_values=True).get("token")
+                token = vals[-1] if vals else ""
+            if not token:
+                auth = self.headers.get("Authorization") or ""
+                if auth.lower().startswith("bearer "):
+                    token = auth[7:].strip()
+            if not token or not hmac.compare_digest(token, WEB_TOKEN):
+                self._send(401, {"error": "нужен токен"})
+                return False
+        return True
+
+    def _origin_allowed(self):
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        if origin.strip().lower() == "null":
+            return False
+        host_header = self.headers.get("Host") or ""
+        try:
+            parsed = urlparse(origin)
+            if parsed.scheme not in ("http", "https"):
+                return False
+            if parsed.username is not None or parsed.password is not None:
+                return False
+            origin_host = parsed.hostname or ""
+            origin_port = parsed.port
+            if origin_port is None:
+                origin_port = 443 if parsed.scheme == "https" else 80
+            host_name, host_port = split_host_port(host_header, None)
+            if host_port is None:
+                host_port = 80
+        except (TypeError, ValueError):
+            return False
+        if origin_host.lower().rstrip(".") != host_name.lower().rstrip("."):
+            return False
+        if origin_port != host_port:
+            return False
+        return _host_header_allowed(host_header, self._bind_ip())
+
+    def _read_body(self, n, timeout=None):
+        """Прочитать ровно n байт с общим дедлайном (защита от slowloris)."""
+        if timeout is None:
+            timeout = HTTP_BODY_TIMEOUT
+        deadline = time.monotonic() + timeout
+        chunks = []
+        remaining = n
+        try:
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise ValueError("таймаут чтения тела запроса")
+                self.connection.settimeout(left)
+                read1 = getattr(self.rfile, "read1", None)
+                chunk = (read1(min(remaining, 65536)) if read1
+                         else self.rfile.read(min(remaining, 65536)))
+                if not chunk:
+                    raise ValueError("неполное тело запроса")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        except (socket.timeout, TimeoutError):
+            raise ValueError("таймаут чтения тела запроса")
+        finally:
+            try:
+                self.connection.settimeout(self.timeout)
+            except OSError:
+                pass
+        return b"".join(chunks)
+
+    def _discard_body(self):
+        """Дочитать небольшое тело POST перед ответом, чтобы не слать RST."""
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) != 1:
+            if lengths:
+                self.close_connection = True
+            return
+        try:
+            n = int(lengths[0])
+        except (TypeError, ValueError):
+            self.close_connection = True
+            return
+        if n <= 0:
+            return
+        if n > MAX_BODY:
+            self.close_connection = True
+            return
+        try:
+            self._read_body(n, timeout=min(HTTP_BODY_TIMEOUT,
+                                          BODY_DRAIN_TIMEOUT))
+        except (ValueError, OSError):
+            self.close_connection = True
 
     def _json_body(self):
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except (TypeError, ValueError):
-            raise ValueError("неверный Content-Length")
-        if n < 0:
-            raise ValueError("неверный Content-Length")
-        if n > MAX_BODY:
-            raise ValueError("тело запроса слишком большое")
-        raw = self.rfile.read(n) if n else b"{}"
-        try:
-            body = json.loads(raw or b"{}")
+            if self.headers.get("Transfer-Encoding"):
+                raise ValueError("неподдерживаемая Transfer-Encoding")
+            lengths = self.headers.get_all("Content-Length") or []
+            if len(lengths) > 1:
+                raise ValueError("неверный Content-Length")
+            try:
+                n = int(lengths[0]) if lengths else 0
+            except (TypeError, ValueError):
+                raise ValueError("неверный Content-Length")
+            if n < 0:
+                raise ValueError("неверный Content-Length")
+            if n > MAX_BODY:
+                raise ValueError("тело запроса слишком большое")
+            raw = self._read_body(n) if n else b"{}"
+            self._request_body_consumed = True
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                raise ValueError("неверный JSON")
+            if not isinstance(body, dict):
+                raise ValueError("ожидается JSON-объект")
+            return body
         except ValueError:
-            raise ValueError("неверный JSON")
-        if not isinstance(body, dict):
-            raise ValueError("ожидается JSON-объект")
-        return body
+            self.close_connection = True
+            raise
 
     def _route(self, routes):
         u = urlparse(self.path)
@@ -3478,11 +3828,13 @@ class Handler(BaseHTTPRequestHandler):
         except (RuntimeError, TimeoutError, ConnectionError, OSError) as e:
             self._send(502, {"error": str(e) or e.__class__.__name__})
         except Exception as e:
-            log("http", self.path, "внутренняя ошибка:", e)
+            log("http", u.path, "внутренняя ошибка:", e)
             self._send(500, {"error": "внутренняя ошибка"})
 
     # --- GET
     def do_GET(self):
+        if not self._authorize():
+            return
         self._route({
             "/": lambda q: self._static("index.html"),
             "/index.html": lambda q: self._static("index.html"),
@@ -3536,20 +3888,26 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, data, ctype, {"Cache-Control": "no-cache", "ETag": etag})
 
     def _events(self, q):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
-        self.close_connection = True
         sub = HUB.subscribe()
+        if sub is None:
+            return self._send(503, {"error": "слишком много подписчиков"})
         try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                self.connection.settimeout(HTTP_WRITE_TIMEOUT)
+            except OSError:
+                pass
             first = json.dumps(PLAYER.snapshot(), ensure_ascii=False)
             self.wfile.write(("event: state\ndata: %s\n\n" % first).encode("utf-8"))
             self.wfile.flush()
             while True:
                 try:
-                    data = sub.get(timeout=15)
+                    data = sub.get(timeout=SSE_KEEPALIVE)
                 except queue.Empty:
                     data = None
                 if data is not None:
@@ -3557,7 +3915,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.wfile.write(b": keepalive\n\n")
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
         finally:
             HUB.unsubscribe(sub)
@@ -3596,19 +3954,17 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- POST
     def do_POST(self):
+        self._request_body_consumed = False
+        if not self._authorize():
+            return
         # Защита от CSRF: браузер не отправит application/json с чужого сайта
         # без CORS-preflight (OPTIONS мы не обслуживаем), а обычная форма
         # может прислать только text/plain / form-urlencoded.
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ctype != "application/json":
             return self._send(415, {"error": "нужен Content-Type: application/json"})
-        origin = self.headers.get("Origin")
-        if origin:
-            parsed = urlparse(origin)
-            host = (self.headers.get("Host") or "").lower()
-            if (parsed.scheme not in ("http", "https")
-                    or parsed.netloc.lower() != host):
-                return self._send(403, {"error": "чужой Origin"})
+        if not self._origin_allowed():
+            return self._send(403, {"error": "чужой Origin"})
         self._route({
             "/api/connect": self._connect,
             "/api/disconnect": lambda q: (PLAYER.disconnect(), self._send(200, {"ok": True})),
@@ -3625,16 +3981,7 @@ class Handler(BaseHTTPRequestHandler):
         host = host.strip()
         if not host or len(host) > 255:
             raise ValueError("нужен host")
-        name, sep, port = host.partition(":")
-        if not name or any(ch.isspace() or ch in "/\\@" for ch in name):
-            raise ValueError("неверный адрес плеера")
-        if sep:
-            try:
-                port_num = int(port)
-            except (TypeError, ValueError):
-                raise ValueError("неверный порт плеера")
-            if not (1 <= port_num <= 65535):
-                raise ValueError("неверный порт плеера")
+        validate_player_host(host)
         ok = PLAYER.connect(host)
         self._send(200 if ok else 502, PLAYER.snapshot())
 
@@ -3713,9 +4060,62 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True, "added": added, "queue": QUEUE.full()})
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """HTTP-сервер с ограничением одновременно обслуживаемых соединений."""
+
+    daemon_threads = True
+    request_queue_size = 64
+    max_threads = HTTP_MAX_THREADS
+
+    def __init__(self, server_address, RequestHandlerClass,
+                 bind_and_activate=True):
+        self._slots = threading.BoundedSemaphore(self.max_threads)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+                try:
+                    request.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                # Дочитываем запрос, иначе close() с непрочитанными данными
+                # на Windows шлёт RST и клиент не успевает увидеть 503.
+                request.settimeout(0.1)
+                drained = 0
+                while drained < 65536:
+                    try:
+                        chunk = request.recv(4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    drained += len(chunk)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 def make_server(port=None, bind=None):
-    srv = ThreadingHTTPServer((WEB_BIND if bind is None else bind,
-                               WEB_PORT if port is None else port), Handler)
+    srv = BoundedThreadingHTTPServer((WEB_BIND if bind is None else bind,
+                                      WEB_PORT if port is None else port),
+                                     Handler)
     srv.daemon_threads = True
     return srv
 
@@ -3724,6 +4124,8 @@ def main():
     srv = make_server()
     log("HiByLink Web Remote: http://%s:%d%s" %
         (WEB_BIND, WEB_PORT, " (плеер %s)" % DEFAULT_HOST if DEFAULT_HOST else ""))
+    if not _is_loopback_bind(WEB_BIND) and not WEB_TOKEN:
+        log("внимание: доступно в сети без токена; задайте WEB_TOKEN для защиты")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

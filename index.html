@@ -869,14 +869,54 @@ let favAt = 0, favBusy = false, favGen = 0, favRefreshTimer = 0;
 let queueSig = "";             // подпись для перерисовки страницы очереди
 let bridgeUp = true;           // есть ли связь с локальным мостом (SSE)
 
+const API_TIMEOUT = 30000;
+function readApiToken() {
+  let token = "";
+  try {
+    token = new URLSearchParams(location.search).get("token") || "";
+    if (token) sessionStorage.setItem("hiby_token", token);
+    else token = sessionStorage.getItem("hiby_token") || "";
+  } catch { /* storage может быть недоступен */ }
+  return token;
+}
+const API_TOKEN = readApiToken();
+function withToken(url) {
+  if (!API_TOKEN) return url;
+  return url + (url.includes("?") ? "&" : "?") +
+    "token=" + encodeURIComponent(API_TOKEN);
+}
+function tokenHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  if (API_TOKEN) headers["X-HiBy-Token"] = API_TOKEN;
+  return headers;
+}
 /* ======================================================= API */
-async function api(path, body) {
-  const opt = body === undefined ? {} :
-    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-  const r = await fetch(path, opt);
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
-  return j;
+async function api(path, body, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs || API_TIMEOUT);
+  const opt = { signal: ctrl.signal };
+  if (body !== undefined) {
+    opt.method = "POST";
+    opt.headers = tokenHeaders({ "Content-Type": "application/json" });
+    opt.body = JSON.stringify(body);
+  } else if (API_TOKEN) {
+    opt.headers = tokenHeaders();
+  }
+  try {
+    const r = await fetch(path, opt);
+    let j = {};
+    try { j = await r.json(); } catch (e) {
+      if (e && e.name === "AbortError") throw e;
+      j = {};
+    }
+    if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+    return j;
+  } catch (e) {
+    if (e && e.name === "AbortError") throw new Error("Мост не ответил вовремя");
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 function control(cmd, value) { return api("/api/control", { cmd, value }).catch(e => toast(e.message)); }
 
@@ -931,8 +971,8 @@ function setFill(r) {
    кеша / локальной папки / iTunes / Deezer. Загружаем лениво: обложки,
    попавшие в область экрана (+320px запас), через очередь не более трёх
    параллельно; промах → плитка-градиент остаётся. */
-const coverApi = (p) => "/api/album-cover?" +
-  new URLSearchParams(Object.entries(p).filter(([, v]) => v));
+const coverApi = (p) => withToken("/api/album-cover?" +
+  new URLSearchParams(Object.entries(p).filter(([, v]) => v)));
 function albumFromUri(uri) {
   const m = /@\[05\]([^\[\]#]*)$/.exec(uri);
   return m ? m[1] : "";
@@ -1208,7 +1248,7 @@ function updateCover() {
   const token = ++coverGeneration;
   const m = S.meta || {};
   const chain = [];
-  if (S.connected && S.cover_version) chain.push("/api/cover?v=" + S.cover_version);
+  if (S.connected && S.cover_version) chain.push(withToken("/api/cover?v=" + S.cover_version));
   if (m.album) chain.push(coverApi({ album: m.album, artist: m.artist }));
   if (m.title) chain.push(coverApi({ song: m.title, artist: m.artist }));
   tryCoverChain(chain, 0, token);
@@ -1263,11 +1303,11 @@ setInterval(tick, 250);
 
 /* ======================================================= события моста */
 function resyncState() {
-  fetch("/api/state").then(r => r.json()).then(render).catch(() => {});
+  api("/api/state").then(render).catch(() => {});
   if (S.connected) refreshQueue();
 }
 function listen() {
-  const es = new EventSource("/api/events");
+  const es = new EventSource(withToken("/api/events"));
   es.addEventListener("state", (e) => {
     let s;
     try { s = JSON.parse(e.data); } catch { return; }
@@ -1595,14 +1635,14 @@ async function refreshQueue() {
   }
 }
 async function queueApi(body) {
-  const r = await api("/api/queue", body);
+  const r = await api("/api/queue", body, 45000);
   if (r.queue) applyQueue(r.queue);
   return r;
 }
 let queueAddBusy = false, queueAddListBusy = false;
 async function queueAdd(items, position) {
   if (queueAddBusy) return;
-  const list = (items || []).filter((item) => item && item.uuid);
+  const list = (items || []).filter((item) => item && (item.uuid || item.track));
   if (!list.length) return;
   queueAddBusy = true;
   try {
@@ -1779,7 +1819,7 @@ window.addEventListener("resize", () => closeContextMenu(false));
 document.addEventListener("scroll", () => closeContextMenu(false), true);
 
 function trackQueueItem(body) {
-  return { uri: body.uri || "", uuid: body.uuid || "",
+  return { uri: body.uri || "", uuid: body.uuid || body.track || "",
            dir: body.dir || "", file: body.file || "", track: body.track || "",
            name: body.name || "", artist: body.artist || "", album: body.album || "" };
 }
@@ -2236,7 +2276,7 @@ async function scan() {
   scanBusy = true;
   clearTimeout(scanTimer); scanTimer = 0;
   try {
-    const r = await api("/api/devices");
+    const r = await api("/api/devices", undefined, 8000);
     if (seq !== scanSeq || !canScan()) return;     // устаревший ответ
     renderFoundDevices(Array.isArray(r.devices) ? r.devices : [],
                        Array.isArray(r.errors) ? r.errors : []);
@@ -2500,7 +2540,7 @@ async function load(fresh) {
   if (v.size != null) qs.set("size", v.size);
   $("more").disabled = true;
   try {
-    const r = await api("/api/list?" + qs);
+    const r = await api("/api/list?" + qs, undefined, 45000);
     if (stack[stack.length - 1] !== v) return;      // пользователь ушёл со списка
     v.size = r.size; v.kind = r.kind; v.items.push(...r.items);
     renderView(false);
@@ -2529,7 +2569,7 @@ function ensureCatalog(force) {
   if (catalog && !force) return Promise.resolve(catalog);
   if (catalogPromise) return catalogPromise;
   const qs = force ? "?refresh=1" : "";
-  catalogPromise = api("/api/catalog" + qs).then((data) => {
+  catalogPromise = api("/api/catalog" + qs, undefined, 60000).then((data) => {
     catalog = data;
     catalogPromise = null;
     return data;
@@ -3100,7 +3140,7 @@ $("more").onclick = () => load(false);
 
 async function play(body) {
   try {
-    const r = await api("/api/play", body);
+    const r = await api("/api/play", body, 45000);
     if (!r.ok) toast("Плеер не начал воспроизведение (код " + r.code + ")");
   } catch (e) { toast(e.message); }
 }
