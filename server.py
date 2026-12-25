@@ -33,6 +33,8 @@ API (JSON, если не указано иное):
   POST /api/play       {"uri","uuid"} | {"uri","index"} | {"dir","file","track"}
   GET  /api/favorites[?refresh=1]  uuid треков в «Избранном» плеера
   POST /api/favorite   {"uuid": "...", "value": true|false}
+  POST /api/window/activate {"show": true|false}  поднять окно настольного
+                           приложения (без окна — 503)
 """
 import hashlib
 import hmac
@@ -3527,6 +3529,10 @@ HTTP_WRITE_TIMEOUT = 10.0      # запись ответа и событий SSE
 SSE_KEEPALIVE = 15.0
 HTTP_MAX_THREADS = 96
 
+# Колбэк настольной оболочки: показать окно из трея. Остаётся None у
+# standalone-сервера (python server.py) — тогда второй экземпляр откроет окно сам.
+WINDOW_ACTIVATOR = None
+
 
 def _is_loopback_bind(bind):
     text = str(bind or "").strip().lower()
@@ -3972,7 +3978,26 @@ class Handler(BaseHTTPRequestHandler):
             "/api/play": self._play,
             "/api/favorite": self._favorite,
             "/api/queue": self._queue,
+            "/api/window/activate": self._activate_window,
         })
+
+    def _activate_window(self, q):
+        """Показать окно запущенного приложения по запросу второго экземпляра."""
+        body = self._json_body()
+        show = body.get("show", True) is not False
+        activator = WINDOW_ACTIVATOR
+        if not callable(activator):
+            return self._send(503, {"ok": False, "error": "окно недоступно"})
+        if show:
+            try:
+                ok = bool(activator())
+            except Exception as e:
+                log("не удалось показать окно:", e)
+                ok = False
+            if not ok:
+                return self._send(503, {"ok": False,
+                                        "error": "не удалось показать окно"})
+        self._send(200, {"ok": True})
 
     def _connect(self, q):
         host = self._json_body().get("host")

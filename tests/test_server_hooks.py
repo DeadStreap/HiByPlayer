@@ -95,6 +95,90 @@ class BridgeInfoTests(unittest.TestCase):
                                        return_value=True):
                     self.assertIsNone(app.running_bridge_url())
 
+    def test_bridge_info_includes_token_only_when_configured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(app, "data_dir", return_value=Path(tmp)):
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("WEB_TOKEN", None)
+                    app.write_bridge_info(8123)
+                    data = json.loads((Path(tmp) / "bridge.json")
+                                      .read_text(encoding="utf-8"))
+                    self.assertNotIn("token", data)
+                with mock.patch.dict(os.environ, {"WEB_TOKEN": " s3cret "}):
+                    app.write_bridge_info(8123)
+                    data = json.loads((Path(tmp) / "bridge.json")
+                                      .read_text(encoding="utf-8"))
+                    self.assertEqual(data["token"], "s3cret")
+
+
+class InstanceActivationTests(unittest.TestCase):
+    class _Resp:
+        def __init__(self, body=b'{"ok": true}', status=200):
+            self.status = status
+            self._body = body
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def test_activate_running_instance_request_and_statuses(self):
+        with mock.patch.object(app.urllib.request, "urlopen",
+                               return_value=self._Resp()) as urlopen, \
+                mock.patch.object(app, "read_bridge_info",
+                                  return_value={"token": "t"}):
+            self.assertEqual(
+                app.activate_running_instance("http://127.0.0.1:9/",
+                                              show=False), "ok")
+        req = urlopen.call_args[0][0]
+        self.assertEqual(req.full_url,
+                         "http://127.0.0.1:9/api/window/activate")
+        self.assertEqual(req.get_method(), "POST")
+        headers = {k.lower(): v for k, v in req.header_items()}
+        self.assertEqual(headers.get("content-type"), "application/json")
+        self.assertEqual(headers.get("x-hiby-token"), "t")
+        self.assertEqual(json.loads(req.data.decode("utf-8")),
+                         {"show": False})
+
+        for code, expected in ((404, "unavailable"), (405, "unavailable"),
+                               (501, "unavailable"), (503, "unavailable"),
+                               (500, "error"), (401, "error")):
+            err = urllib.error.HTTPError("http://x/", code, "err", None, None)
+            with mock.patch.object(app.urllib.request, "urlopen",
+                                   side_effect=err):
+                self.assertEqual(app.activate_running_instance("http://x/"),
+                                 expected, code)
+        with mock.patch.object(app.urllib.request, "urlopen",
+                               side_effect=OSError("refused")):
+            self.assertEqual(app.activate_running_instance("http://x/"),
+                             "error")
+        with mock.patch.object(app.urllib.request, "urlopen",
+                               return_value=self._Resp(b'{"ok": false}')):
+            self.assertEqual(app.activate_running_instance("http://x/"),
+                             "unavailable")
+        self.assertEqual(app.activate_running_instance(""), "error")
+
+    def test_wake_running_instance_retries_until_activator_ready(self):
+        with mock.patch.object(app, "activate_running_instance",
+                               side_effect=["unavailable", "ok"]) as act, \
+                mock.patch.object(app.time, "sleep") as sleep:
+            self.assertTrue(app.wake_running_instance("http://x/",
+                                                      show=False, wait=1.0))
+        self.assertEqual(act.call_args_list,
+                         [mock.call("http://x/", show=False),
+                          mock.call("http://x/", show=False)])
+        sleep.assert_called_once()
+
+        with mock.patch.object(app, "activate_running_instance",
+                               return_value="unavailable") as act, \
+                mock.patch.object(app.time, "sleep"):
+            self.assertFalse(app.wake_running_instance("http://x/", wait=0))
+        act.assert_called_once_with("http://x/", show=True)
+
 
 class InstanceLockTests(unittest.TestCase):
     def test_lock_is_exclusive_and_released(self):
@@ -478,9 +562,27 @@ class OpenWindowTests(unittest.TestCase):
         self.assertIs(seen["closing"], False)
         self.assertEqual(seen["hide"], 1)
 
+    def test_bridge_activator_reveals_window_from_tray(self):
+        seen = {}
+
+        def during(window):
+            api = FakeWindowApi.instances[-1]
+            window.events.shown.fire()
+            seen["callable"] = callable(server.WINDOW_ACTIVATOR)
+            seen["ok"] = server.WINDOW_ACTIVATOR()
+            seen["show"] = api.show_calls
+
+        webview, api = self.open({"bounds": None, "maximized": False},
+                                 tray=True, minimized=True,
+                                 during_start=during)
+        self.assertTrue(seen["callable"])
+        self.assertTrue(seen["ok"])
+        self.assertEqual(seen["show"], 1)
+        self.assertIsNone(server.WINDOW_ACTIVATOR)
+
 
 class RunFlowTests(unittest.TestCase):
-    def test_second_instance_opens_window_for_running_bridge(self):
+    def test_second_instance_activates_running_window(self):
         fake_webview = types.ModuleType("webview")
         with mock.patch.dict(sys.modules, {"webview": fake_webview}), \
                 mock.patch.object(app, "bridge_alive", return_value=False), \
@@ -488,11 +590,43 @@ class RunFlowTests(unittest.TestCase):
                                   return_value=None), \
                 mock.patch.object(app, "running_bridge_url",
                                   return_value="http://127.0.0.1:8321/"), \
+                mock.patch.object(app, "wake_running_instance",
+                                  return_value=True) as wake, \
                 mock.patch.object(app, "open_window") as opened, \
                 mock.patch.object(app, "start_bridge") as start:
             self.assertEqual(app.run(), 0)
-        opened.assert_called_once_with(fake_webview,
-                                       "http://127.0.0.1:8321/", False, False)
+        wake.assert_called_once_with("http://127.0.0.1:8321/", show=True)
+        opened.assert_not_called()
+        start.assert_not_called()
+
+    def test_running_default_bridge_activation_avoids_second_window(self):
+        fake_webview = types.ModuleType("webview")
+        with mock.patch.dict(sys.modules, {"webview": fake_webview}), \
+                mock.patch.object(app, "bridge_alive", return_value=True), \
+                mock.patch.object(app, "wake_running_instance",
+                                  return_value=True) as wake, \
+                mock.patch.object(app, "acquire_instance_lock") as lock, \
+                mock.patch.object(app, "open_window") as opened:
+            self.assertEqual(app.run(), 0)
+        wake.assert_called_once_with("http://127.0.0.1:8080/", show=True)
+        opened.assert_not_called()
+        lock.assert_not_called()
+
+    def test_minimized_second_instance_exits_without_window(self):
+        fake_webview = types.ModuleType("webview")
+        with mock.patch.dict(sys.modules, {"webview": fake_webview}), \
+                mock.patch.object(app, "bridge_alive", return_value=False), \
+                mock.patch.object(app, "acquire_instance_lock",
+                                  return_value=None), \
+                mock.patch.object(app, "running_bridge_url",
+                                  return_value="http://127.0.0.1:8321/"), \
+                mock.patch.object(app, "wake_running_instance",
+                                  return_value=True) as wake, \
+                mock.patch.object(app, "open_window") as opened, \
+                mock.patch.object(app, "start_bridge") as start:
+            self.assertEqual(app.run(minimized=True), 0)
+        wake.assert_called_once_with("http://127.0.0.1:8321/", show=False)
+        opened.assert_not_called()
         start.assert_not_called()
 
     def test_minimized_flag_is_passed_to_window(self):
@@ -503,9 +637,12 @@ class RunFlowTests(unittest.TestCase):
                                   return_value=None), \
                 mock.patch.object(app, "running_bridge_url",
                                   return_value="http://127.0.0.1:8321/"), \
+                mock.patch.object(app, "wake_running_instance",
+                                  return_value=False) as wake, \
                 mock.patch.object(app, "open_window") as opened, \
                 mock.patch.object(app, "start_bridge") as start:
             self.assertEqual(app.run(minimized=True), 0)
+        wake.assert_called_once_with("http://127.0.0.1:8321/", show=False)
         opened.assert_called_once_with(fake_webview,
                                        "http://127.0.0.1:8321/", False, True)
         start.assert_not_called()
@@ -4219,6 +4356,37 @@ class HandlerHttpTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             srv._slots.release()
+
+    def test_window_activate_calls_activator_and_supports_show_false(self):
+        calls = []
+
+        def activate():
+            calls.append(1)
+            return True
+
+        headers = {"Content-Type": "application/json"}
+        with mock.patch.object(server, "WINDOW_ACTIVATOR", None):
+            code, body = self.post("/api/window/activate", b"{}", headers)
+        self.assertEqual(code, 503)
+        self.assertFalse(body["ok"])
+        with mock.patch.object(server, "WINDOW_ACTIVATOR", activate):
+            code, body = self.post("/api/window/activate",
+                                   b'{"show": false}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(body, {"ok": True})
+            self.assertEqual(calls, [])
+            code, body = self.post("/api/window/activate",
+                                   b'{"show": true}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(calls, [1])
+        with mock.patch.object(server, "WINDOW_ACTIVATOR",
+                               lambda: False):
+            code, body = self.post("/api/window/activate", b"{}", headers)
+        self.assertEqual(code, 503)
+        with mock.patch.object(server, "WINDOW_ACTIVATOR",
+                               mock.Mock(side_effect=RuntimeError("boom"))):
+            code, body = self.post("/api/window/activate", b"{}", headers)
+        self.assertEqual(code, 503)
 
     def test_post_requires_json_content_type(self):
         code, body = self.post("/api/queue", b'{"action":"bogus"}',

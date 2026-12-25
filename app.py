@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -187,6 +188,9 @@ def write_bridge_info(port):
     path = bridge_info_path()
     try:
         data = {"url": "http://127.0.0.1:%d" % port, "port": port, "pid": os.getpid()}
+        token = os.environ.get("WEB_TOKEN", "").strip()
+        if token:
+            data["token"] = token
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(data), encoding="utf-8")
         os.replace(tmp, path)
@@ -231,6 +235,53 @@ def running_bridge_url():
             and 0 < port < 65536 and bridge_alive(port)):
         return "http://127.0.0.1:%d/" % port
     return None
+
+
+def activate_running_instance(url, show=True, timeout=1.5):
+    """Попросить запущенный экземпляр показать своё окно.
+
+    Возвращает "ok" (окно поднято), "unavailable" (мост без окна: standalone
+    server.py или старый exe) или "error" (мост не ответил).
+    """
+    if not url:
+        return "error"
+    info = read_bridge_info() or {}
+    token = info.get("token") or os.environ.get("WEB_TOKEN", "").strip()
+    req = urllib.request.Request(
+        url.rstrip("/") + "/api/window/activate",
+        data=json.dumps({"show": bool(show)}).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"})
+    if token:
+        req.add_header("X-HiBy-Token", token)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = json.loads(r.read().decode("utf-8") or "{}")
+            if r.status == 200 and isinstance(body, dict) and body.get("ok"):
+                return "ok"
+            return "unavailable"
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 405, 501, 503):
+            return "unavailable"
+        return "error"
+    except (OSError, ValueError):
+        return "error"
+
+
+def wake_running_instance(url, show=True, wait=0.8):
+    """Поднять окно запущенного приложения; True, если оно уже есть.
+
+    Коротко повторяем запрос на случай, если первый экземпляр только что
+    записал bridge.json, но ещё не зарегистрировал окно.
+    """
+    deadline = time.time() + wait
+    while True:
+        res = activate_running_instance(url, show=show)
+        if res == "ok":
+            return True
+        if res != "unavailable" or time.time() >= deadline:
+            return False
+        time.sleep(0.1)
 
 
 def instance_lock_path():
@@ -1214,6 +1265,13 @@ def open_window(webview, url, debug, minimized=False):
             except Exception:
                 pass
 
+    def activate_window():
+        """Второй экземпляр просит показать это окно (в т.ч. из трея)."""
+        if state["quitting"]:
+            return False
+        reveal()
+        return True
+
     def request_close():
         """Кнопка X или Alt+F4: при включённом трее прячем окно."""
         if state["quitting"] or not state["tray_on"]:
@@ -1230,6 +1288,12 @@ def open_window(webview, url, debug, minimized=False):
 
     api._tray_sync = sync_tray
     api._close_handler = request_close
+
+    # Локальный HTTP-мост зовёт activate_window из потока запроса, когда
+    # пользователь запускает exe второй раз (Stream Deck, ярлык, автозапуск).
+    server_mod = sys.modules.get("server")
+    if server_mod is not None:
+        server_mod.WINDOW_ACTIVATOR = activate_window
 
     def on_shown():
         if minimized and not state["revealed"]:
@@ -1267,6 +1331,10 @@ def open_window(webview, url, debug, minimized=False):
         webview.start(debug=debug, private_mode=False,
                       storage_path=str(storage))
     finally:
+        if (server_mod is not None
+                and getattr(server_mod, "WINDOW_ACTIVATOR", None)
+                is activate_window):
+            server_mod.WINDOW_ACTIVATOR = None
         tray = state.get("tray")
         state["tray"] = None
         if tray is not None:
@@ -1279,9 +1347,19 @@ def open_window(webview, url, debug, minimized=False):
 def run(debug=False, minimized=False):
     import webview
 
+    def existing_instance(url):
+        """Поднять окно уже запущенного приложения, не создавая второе.
+
+        При --minimized только проверяем, что экземпляр с окном жив: окно
+        из трея не показываем, а тихо выходим.
+        """
+        return wake_running_instance(url, show=not minimized)
+
     if bridge_alive(DEFAULT_PORT):        # уже запущенный мост не трогаем
-        open_window(webview, "http://127.0.0.1:%d/" % DEFAULT_PORT, debug,
-                    minimized)
+        url = "http://127.0.0.1:%d/" % DEFAULT_PORT
+        if existing_instance(url):
+            return 0
+        open_window(webview, url, debug, minimized)
         return 0
 
     lock = acquire_instance_lock()
@@ -1291,6 +1369,8 @@ def run(debug=False, minimized=False):
         # bridge.json и пробуем перехватить блокировку, если он завершился.
         url = running_bridge_url()
         if url:
+            if existing_instance(url):
+                return 0
             open_window(webview, url, debug, minimized)
             return 0
         lock = acquire_instance_lock()

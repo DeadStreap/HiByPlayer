@@ -6,6 +6,19 @@
 <title>HiByPlayer</title>
 <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0d0d0f" media="(prefers-color-scheme: dark)">
+<script>
+  /* Ранняя тема и масштаб текста до первой отрисовки, чтобы не было вспышки. */
+  (function () {
+    try {
+      var p = JSON.parse(localStorage.getItem("hiby_prefs_v1") || "{}");
+      var theme = p.theme === "light" || p.theme === "dark" ? p.theme
+        : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      document.documentElement.dataset.theme = theme;
+      var s = +p.textScale;
+      if (s >= 90 && s <= 120) document.documentElement.style.setProperty("--text-scale", String(s / 100));
+    } catch (e) {}
+  })();
+</script>
 <style>
 /* ============================ токены ============================ */
 :root {
@@ -19,29 +32,34 @@
   --active: rgba(0, 0, 0, .09);
   --accent: #0071e3;
   --accent-hover: #0077ed;
+  --accent-soft: rgba(0, 113, 227, .12);
+  --accent-glow: rgba(0, 113, 227, .32);
+  --on-accent: #ffffff;
   --danger: #de3b2f;
   --thumb-shadow: 0 1px 4px rgba(0,0,0,.25);
   --card-shadow: 0 2px 10px rgba(0,0,0,.06), 0 10px 34px rgba(0,0,0,.05);
   --radius: 12px;
   --chrome: 0px;
+  --text-scale: 1;
   color-scheme: light;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0d0d0f;
-    --surface: #1c1c1e;
-    --glass: rgba(28, 28, 30, .72);
-    --text: #f5f5f7;
-    --text2: #98989d;
-    --hair: rgba(255, 255, 255, .13);
-    --hover: rgba(255, 255, 255, .08);
-    --active: rgba(255, 255, 255, .14);
-    --accent: #0a84ff;
-    --accent-hover: #2a90ff;
-    --danger: #ff6a5e;
-    --card-shadow: 0 2px 10px rgba(0,0,0,.45), 0 10px 34px rgba(0,0,0,.4);
-    color-scheme: dark;
-  }
+:root[data-theme="dark"] {
+  --bg: #0d0d0f;
+  --surface: #1c1c1e;
+  --glass: rgba(28, 28, 30, .72);
+  --text: #f5f5f7;
+  --text2: #98989d;
+  --hair: rgba(255, 255, 255, .13);
+  --hover: rgba(255, 255, 255, .08);
+  --active: rgba(255, 255, 255, .14);
+  --accent: #0a84ff;
+  --accent-hover: #2a90ff;
+  --accent-soft: rgba(10, 132, 255, .2);
+  --accent-glow: rgba(10, 132, 255, .38);
+  --on-accent: #ffffff;
+  --danger: #ff6a5e;
+  --card-shadow: 0 2px 10px rgba(0,0,0,.45), 0 10px 34px rgba(0,0,0,.4);
+  color-scheme: dark;
 }
 html.shell { --chrome: 36px; }
 * { box-sizing: border-box; }
@@ -49,8 +67,11 @@ html, body { margin: 0; height: 100%; }
 body {
   background: var(--bg);
   color: var(--text);
-  font: 400 15px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
-        Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+         Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: calc(15px * var(--text-scale, 1));
+  font-weight: 400;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
   user-select: none;
@@ -87,7 +108,7 @@ button { cursor: pointer; background: none; border: 0; padding: 0; }
 html.shell .titlebar { display: flex; }
 .tb-drag { flex: 1; min-width: 0; display: flex; align-items: center; padding-left: 14px; }
 .tb-name {
-  font-size: 12px; font-weight: 600; letter-spacing: .02em;
+  font-size:calc(12px * var(--text-scale, 1)); font-weight: 600; letter-spacing: .02em;
   color: var(--text2);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
@@ -133,12 +154,12 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
   display: grid; place-items: center;
 }
 .brand .mark svg { width: 16px; height: 16px; fill: #fff; }
-.brand b { font-size: 17px; font-weight: 700; letter-spacing: -.01em; }
+.brand b { font-size:calc(17px * var(--text-scale, 1)); font-weight: 700; letter-spacing: -.01em; }
 .status {
   display: flex; align-items: center; gap: 8px;
   margin: 14px 4px 0; padding: 7px 10px;
   border-radius: 9px; background: var(--hover);
-  font-size: 13px; color: var(--text2);
+  font-size:calc(13px * var(--text-scale, 1)); color: var(--text2);
   min-width: 0;
 }
 .status .dot {
@@ -159,24 +180,24 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .searchbox input {
   width: 100%; padding: 8px 10px 8px 30px;
   border-radius: 9px; border: 1px solid transparent;
-  background: var(--hover); font-size: 14px;
+  background: var(--hover); font-size:calc(14px * var(--text-scale, 1));
   transition: background .15s, border-color .15s;
 }
 .searchbox input:focus { outline: none; background: var(--surface); border-color: var(--accent); }
 .nav-label {
-  margin: 18px 12px 6px; font-size: 11px; font-weight: 700;
+  margin: 18px 12px 6px; font-size:calc(11px * var(--text-scale, 1)); font-weight: 700;
   letter-spacing: .08em; text-transform: uppercase; color: var(--text2);
 }
 .nav button.item {
   display: flex; align-items: center; gap: 10px; width: 100%;
-  padding: 7px 10px; border-radius: 9px; font-size: 14px;
+  padding: 7px 10px; border-radius: 9px; font-size:calc(14px * var(--text-scale, 1));
   color: var(--text); text-align: left;
   transition: background .12s;
 }
 .nav button.item svg { width: 17px; height: 17px; fill: var(--accent); flex: none; }
 .nav button.item:hover { background: var(--hover); }
 .nav button.item[aria-current="true"] { background: var(--active); font-weight: 600; }
-.side-foot { margin-top: auto; padding: 12px 12px 0; font-size: 12px; color: var(--text2); }
+.side-foot { margin-top: auto; padding: 12px 12px 0; font-size:calc(12px * var(--text-scale, 1)); color: var(--text2); }
 
 /* ---- контент ---- */
 .main-col { min-height: 0; }
@@ -195,19 +216,19 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
   border-radius: 18px; box-shadow: var(--card-shadow);
   padding: 30px 28px;
 }
-.connect h1 { margin: 0 0 8px; font-size: 23px; font-weight: 700; letter-spacing: -.02em; }
-.connect .desc { margin: 0 0 18px; color: var(--text2); font-size: 14px; }
+.connect h1 { margin: 0 0 8px; font-size:calc(23px * var(--text-scale, 1)); font-weight: 700; letter-spacing: -.02em; }
+.connect .desc { margin: 0 0 18px; color: var(--text2); font-size:calc(14px * var(--text-scale, 1)); }
 .connect form { display: flex; gap: 10px; }
 .connect input {
   flex: 1; min-width: 0; padding: 10px 13px;
   border-radius: 10px; border: 1px solid var(--hair);
-  background: var(--bg); font-size: 15px;
+  background: var(--bg); font-size:calc(15px * var(--text-scale, 1));
 }
 .connect input:focus { outline: none; border-color: var(--accent); }
 .connect input:disabled { opacity: .6; cursor: default; }
 .btn {
   padding: 10px 18px; border-radius: 999px;
-  background: var(--accent); color: #fff; font-weight: 600; font-size: 14px;
+  background: var(--accent); color: var(--on-accent); font-weight: 600; font-size:calc(14px * var(--text-scale, 1));
   transition: background .15s;
   white-space: nowrap;
 }
@@ -226,27 +247,27 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .found button:hover { background: var(--active); }
 .found button:disabled { opacity: .5; cursor: default; }
 .found button:disabled:hover { background: var(--hover); }
-.found .fname { font-weight: 600; font-size: 14px; }
-.found .fhost { font-size: 13px; color: var(--text2); font-variant-numeric: tabular-nums; }
-.hint { margin: 14px 2px 0; font-size: 13px; color: var(--text2); }
-.err { margin: 12px 2px 0; font-size: 13px; color: var(--danger); }
+.found .fname { font-weight: 600; font-size:calc(14px * var(--text-scale, 1)); }
+.found .fhost { font-size:calc(13px * var(--text-scale, 1)); color: var(--text2); font-variant-numeric: tabular-nums; }
+.hint { margin: 14px 2px 0; font-size:calc(13px * var(--text-scale, 1)); color: var(--text2); }
+.err { margin: 12px 2px 0; font-size:calc(13px * var(--text-scale, 1)); color: var(--danger); }
 .err:empty { display: none; }
 
 /* ============================ медиатека ============================ */
-.crumbs { display: flex; flex-wrap: wrap; gap: 4px 2px; margin-bottom: 6px; font-size: 13px; color: var(--text2); }
+.crumbs { display: flex; flex-wrap: wrap; gap: 4px 2px; margin-bottom: 6px; font-size:calc(13px * var(--text-scale, 1)); color: var(--text2); }
 .crumbs button { color: var(--text2); padding: 1px 4px; border-radius: 5px; }
 .crumbs button:hover { text-decoration: underline; }
 .crumbs .sep { opacity: .55; padding: 0 1px; }
 .view-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; margin: 2px 0 20px; }
 .view-head h1 {
-  margin: 0; font-size: clamp(24px, 3.4vw, 34px); font-weight: 700;
+  margin: 0; font-size:calc(clamp(24px, 3.4vw, 34px) * var(--text-scale, 1)); font-weight: 700;
   letter-spacing: -.022em; overflow-wrap: anywhere;
 }
-.view-head .count { display: block; margin-top: 3px; font-size: 13px; color: var(--text2); }
+.view-head .count { display: block; margin-top: 3px; font-size:calc(13px * var(--text-scale, 1)); color: var(--text2); }
 .view-actions { display: flex; gap: 10px; flex: none; padding-bottom: 4px; }
 
 .seg { display: inline-flex; gap: 4px; background: var(--hover); border-radius: 10px; padding: 3px; margin-bottom: 16px; }
-.seg button { padding: 5px 13px; border-radius: 8px; font-size: 13px; color: var(--text2); }
+.seg button { padding: 5px 13px; border-radius: 8px; font-size:calc(13px * var(--text-scale, 1)); color: var(--text2); }
 .seg button[aria-pressed="true"] { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: 0 1px 4px rgba(0,0,0,.12); }
 
 /* ---- сетка альбомов ---- */
@@ -260,7 +281,7 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
   transition: transform .18s ease;
 }
 .card:hover .art { transform: scale(1.025); }
-.card .art .letter { font-size: 46px; font-weight: 700; color: rgba(255,255,255,.85); }
+.card .art .letter { font-size:calc(46px * var(--text-scale, 1)); font-weight: 700; color: rgba(255,255,255,.85); }
 .card:hover .art .letter { opacity: .25; transition: opacity .15s; }
 .card .art .playover {
   position: absolute; right: 10px; bottom: 10px;
@@ -279,9 +300,9 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
   object-fit: cover; opacity: 0; transition: opacity .3s ease;
 }
 .art img.loaded, .thumb img.loaded { opacity: 1; }
-.card .cname { margin: 10px 2px 2px; font-size: 14px; font-weight: 600; letter-spacing: -.01em;
+.card .cname { margin: 10px 2px 2px; font-size:calc(14px * var(--text-scale, 1)); font-weight: 600; letter-spacing: -.01em;
                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.card .csub { margin: 0 2px; font-size: 13px; color: var(--text2);
+.card .csub { margin: 0 2px; font-size:calc(13px * var(--text-scale, 1)); color: var(--text2);
               white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---- списки строк ---- */
@@ -296,20 +317,20 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .row:hover { background: var(--hover); }
 .row .idx {
   width: 26px; flex: none; text-align: right;
-  font-size: 13px; color: var(--text2); font-variant-numeric: tabular-nums;
+  font-size:calc(13px * var(--text-scale, 1)); color: var(--text2); font-variant-numeric: tabular-nums;
 }
 .row .thumb {
   position: relative; overflow: hidden;
   width: 40px; height: 40px; border-radius: 7px; flex: none;
   display: grid; place-items: center; color: rgba(255,255,255,.85);
-  font-size: 16px; font-weight: 700;
+  font-size:calc(16px * var(--text-scale, 1)); font-weight: 700;
 }
 .row .meta { flex: 1; min-width: 0; }
-.row .meta b { display: block; font-weight: 500; font-size: 14px;
+.row .meta b { display: block; font-weight: 500; font-size:calc(14px * var(--text-scale, 1));
                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.row .meta span { display: block; font-size: 13px; color: var(--text2);
+.row .meta span { display: block; font-size:calc(13px * var(--text-scale, 1)); color: var(--text2);
                   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.row .badge { flex: none; font-size: 11px; font-weight: 700; letter-spacing: .04em;
+.row .badge { flex: none; font-size:calc(11px * var(--text-scale, 1)); font-weight: 700; letter-spacing: .04em;
               color: var(--text2); font-variant-numeric: tabular-nums; }
 .row .rowplay { flex: none; width: 34px; height: 34px; border-radius: 50%;
                 display: grid; place-items: center; color: var(--text2); opacity: 0; transition: opacity .12s; }
@@ -331,8 +352,8 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
   font: inherit; text-align: left;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.qname { font-weight: 500; font-size: 14px; }
-.qartist { font-size: 13px; color: var(--text2); }
+.qname { font-weight: 500; font-size:calc(14px * var(--text-scale, 1)); }
+.qartist { font-size:calc(13px * var(--text-scale, 1)); color: var(--text2); }
 .qname[hidden], .qartist[hidden] { display: none; }
 .qname[data-clickable="true"], .qartist[data-clickable="true"] { cursor: pointer; }
 .qname[data-clickable="true"]:hover, .qartist[data-clickable="true"]:hover {
@@ -345,7 +366,7 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .qrow .qplay { margin-right: 2px; }
 .qrow .qplay:focus-visible { opacity: 1; }
 .qdrag { flex: none; padding: 0 0 0 9px; color: var(--text2); opacity: 0;
-         font-size: 13px; letter-spacing: -2px; cursor: grab; user-select: none; }
+         font-size:calc(13px * var(--text-scale, 1)); letter-spacing: -2px; cursor: grab; user-select: none; }
 .qdrag[hidden] { display: none; }
 .qrow:hover .qdrag { opacity: .75; }
 .qmoves { flex: none; display: flex; align-items: center; gap: 1px; opacity: 0;
@@ -368,14 +389,48 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .qitem.dragover .qrow { box-shadow: inset 0 2px 0 var(--accent); }
 
 /* ---- настройки ---- */
-.rows > .setting-row, .rows > .settings-actions, .rows > .settings-note {
-  border-top: 1px solid var(--hair);
+.rows.settings-mode { background: transparent; box-shadow: none; border-radius: 0; overflow: visible; }
+.settings-group + .settings-group { margin-top: 22px; }
+.settings-heading {
+  margin: 0 0 8px 4px; font-size:calc(13px * var(--text-scale, 1)); font-weight: 700;
+  color: var(--text2); letter-spacing: .01em;
 }
-.rows > .setting-row:first-child, .rows > .settings-note:first-child { border-top: 0; }
-.setting-row { display: flex; align-items: center; gap: 16px; padding: 15px 18px; }
+.settings-card {
+  background: var(--surface); border-radius: 14px;
+  box-shadow: var(--card-shadow); overflow: hidden;
+}
+.settings-card > * + * { border-top: 1px solid var(--hair); }
+.setting-row { display: flex; align-items: center; gap: 16px; padding: 14px 18px; min-height: 64px; }
 .setting-info { flex: 1; min-width: 0; }
-.setting-info b { display: block; font-size: 14.5px; font-weight: 600; }
-.setting-info span { display: block; margin-top: 3px; font-size: 13px; color: var(--text2); }
+.setting-info b { display: block; font-size:calc(14.5px * var(--text-scale, 1)); font-weight: 600; }
+.setting-info span { display: block; margin-top: 3px; font-size:calc(13px * var(--text-scale, 1)); color: var(--text2); }
+.setting-control { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; min-width: 0; max-width: 62%; }
+.setting-control input[type="range"] { width: 150px; max-width: 100%; }
+.setting-control .ov-opts { width: min(294px, 100%); }
+.setting-control .btn { padding: 8px 14px; font-size: calc(13px * var(--text-scale, 1)); }
+.pref-value {
+  min-width: 4ch; text-align: right; font-size: calc(13px * var(--text-scale, 1));
+  color: var(--text2); font-variant-numeric: tabular-nums;
+}
+.seg.ctl { margin: 0; flex-wrap: wrap; justify-content: flex-end; }
+.seg.ctl button { border-radius: 7px; }
+.seg.ctl button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,.14); }
+.swatches { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.swatch {
+  position: relative; width: 28px; height: 28px; border-radius: 50%; flex: none;
+  box-shadow: inset 0 0 0 1px rgba(127,127,127,.28);
+  transition: transform .12s;
+}
+.swatch:hover { transform: scale(1.08); }
+.swatch::after {
+  content: "✓"; position: absolute; inset: 0; display: none; place-items: center;
+  font-size: 13px; font-weight: 700; color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,.65);
+}
+.swatch[aria-pressed="true"] { outline: 2px solid var(--text); outline-offset: 2px; }
+.swatch[aria-pressed="true"]::after { display: grid; }
+.swatch-auto {
+  background: conic-gradient(from 200deg, #ff6b5e, #ffb020, #c6f24e, #2dd4bf, #0a84ff, #8b7cf6, #f472b6, #ff6b5e);
+}
 .switch {
   position: relative; flex: none; width: 46px; height: 27px; border-radius: 999px;
   background: var(--active); transition: background .15s;
@@ -388,10 +443,50 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .switch[aria-checked="true"] { background: var(--accent); }
 .switch[aria-checked="true"]::after { transform: translateX(19px); }
 .switch:disabled { opacity: .45; cursor: default; }
-.settings-actions { display: flex; flex-wrap: wrap; gap: 10px; padding: 15px 18px; }
-.settings-note { padding: 13px 18px; font-size: 13px; color: var(--text2); overflow-wrap: anywhere; }
-.settings-note code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.settings-actions { display: flex; flex-wrap: wrap; gap: 10px; padding: 14px 18px; }
+.settings-actions .btn { padding: 8px 15px; font-size:calc(13px * var(--text-scale, 1)); }
+.settings-note { padding: 12px 18px; font-size:calc(13px * var(--text-scale, 1)); color: var(--text2); overflow-wrap: anywhere; }
+.settings-note code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size:calc(12px * var(--text-scale, 1)); }
 .settings-warn { color: var(--danger); }
+@media (max-width: 640px) {
+  .setting-row { flex-wrap: wrap; gap: 10px; }
+  .setting-control { flex: 1 1 100%; max-width: none; justify-content: flex-start; }
+  .swatches, .seg.ctl { justify-content: flex-start; }
+}
+
+/* ---- подсказка по горячим клавишам ---- */
+.help-dialog {
+  width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 32px);
+  margin: auto; padding: 0; border: 1px solid var(--hair); border-radius: 18px;
+  background: var(--surface); color: var(--text);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, .42);
+  overflow: hidden;
+}
+.help-dialog[open] { display: flex; }
+.help-dialog::backdrop {
+  background: rgba(0, 0, 0, .42);
+  -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
+}
+.help-card { display: flex; flex-direction: column; width: 100%; max-height: calc(100vh - 34px); min-height: 0; }
+.help-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 10px; flex: none; }
+.help-head h2 { margin: 0; font-size: calc(19px * var(--text-scale, 1)); font-weight: 700; letter-spacing: -.015em; }
+.help-body { overflow-y: auto; min-height: 0; padding: 0 18px 16px; }
+.help-list { display: grid; gap: 0; margin: 0; padding: 0; }
+.help-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 7px 0; border-top: 1px solid var(--hair); }
+.help-row:first-child { border-top: 0; }
+.help-row dt { margin: 0; display: flex; flex-wrap: wrap; gap: 5px; align-items: center; color: var(--text2); }
+.help-row dd { margin: 0; font-size: calc(13.5px * var(--text-scale, 1)); text-align: right; }
+kbd {
+  display: inline-block; padding: 2px 6px; border-radius: 6px;
+  border: 1px solid var(--hair); background: var(--hover); box-shadow: 0 1px 0 var(--hair);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: calc(11.5px * var(--text-scale, 1)); font-weight: 600; color: var(--text);
+  white-space: nowrap; line-height: 1.35;
+}
+.help-note {
+  margin: 12px 0 0; padding-top: 12px; border-top: 1px solid var(--hair);
+  font-size: calc(12.5px * var(--text-scale, 1)); color: var(--text2);
+}
 
 /* ---- контекстное меню ---- */
 .ctxmenu {
@@ -401,7 +496,7 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 }
 .ctxmenu button {
   display: block; width: 100%; padding: 8px 10px; border-radius: 7px;
-  text-align: left; font-size: 14px; white-space: nowrap;
+  text-align: left; font-size:calc(14px * var(--text-scale, 1)); white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis;
 }
 .ctxmenu button:hover, .ctxmenu button:focus-visible { background: var(--hover); }
@@ -417,7 +512,7 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .bars i:nth-child(3) { height: 45%; animation-delay: .5s; }
 @keyframes bar { 50% { transform: scaleY(.35); } }
 
-.empty { padding: 44px 20px; text-align: center; color: var(--text2); font-size: 14px; }
+.empty { padding: 44px 20px; text-align: center; color: var(--text2); font-size:calc(14px * var(--text-scale, 1)); }
 .more-wrap { display: grid; place-items: center; padding: 18px 0 4px; }
 
 /* ============================ нижняя панель ============================ */
@@ -442,18 +537,18 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
   width: 46px; height: 46px; border-radius: 9px; flex: none;
   display: grid; place-items: center; overflow: hidden;
   background-size: cover; background-position: center;
-  color: rgba(255,255,255,.9); font-size: 20px; font-weight: 700;
+  color: rgba(255,255,255,.9); font-size:calc(20px * var(--text-scale, 1)); font-weight: 700;
   box-shadow: 0 1px 6px rgba(0,0,0,.2);
 }
 .np-titles { flex: 1; min-width: 0; cursor: pointer; }
-.np-titles b { display: block; font-size: 14px; font-weight: 600;
+.np-titles b { display: block; font-size:calc(14px * var(--text-scale, 1)); font-weight: 600;
                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.np-titles span { display: block; font-size: 12px; color: var(--text2);
+.np-titles span { display: block; font-size:calc(12px * var(--text-scale, 1)); color: var(--text2);
                   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .np-center { display: flex; align-items: center; justify-content: center; gap: 6px; }
 .prog { display: flex; align-items: center; gap: 10px; }
-.prog .times { font-size: 12px; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 4ch; }
+.prog .times { font-size:calc(12px * var(--text-scale, 1)); color: var(--text2); font-variant-numeric: tabular-nums; min-width: 4ch; }
 .np-left .prog { margin-left: auto; }
 .iconbtn {
   width: 38px; height: 38px; border-radius: 50%;
@@ -469,9 +564,17 @@ html.shell .rg-bottomright { bottom: 0; right: 0; width: 10px; height: 10px; cur
 .iconbtn:disabled:hover { background: none; transform: none; }
 
 .vol { display: flex; align-items: center; gap: 8px; flex: none; }
-.vol svg { width: 16px; height: 16px; fill: var(--text2); flex: none; }
+.vol > svg { width: 16px; height: 16px; fill: var(--text2); flex: none; }
+.vol .mutebtn {
+  width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
+  color: var(--text2); flex: none; transition: background .12s, color .12s;
+}
+.vol .mutebtn:hover { background: var(--hover); color: var(--text); }
+.vol .mutebtn[aria-pressed="true"] { color: var(--danger); }
+.vol .mutebtn:disabled { opacity: .4; cursor: default; }
+.vol .mutebtn svg { width: 16px; height: 16px; fill: currentColor; }
 .vol input { width: 110px; }
-.vol-pct { min-width: 4ch; font-size: 12px; color: var(--text2); text-align: right;
+.vol-pct { min-width: 4ch; font-size:calc(12px * var(--text-scale, 1)); color: var(--text2); text-align: right;
            font-variant-numeric: tabular-nums; }
 
 /* ============================ ползунки ============================ */
@@ -501,23 +604,138 @@ input[type="range"]::-moz-range-thumb {
   padding: 20px 24px;
   background: var(--bg);
   overflow: hidden; overscroll-behavior: contain;
-}
-.ov-bg { position: absolute; inset: -60px; background-size: cover; background-position: center;
-         filter: blur(70px) brightness(.9); opacity: .45; }
-@media (prefers-color-scheme: dark) { .ov-bg { opacity: .3; } }
-.ov-close { position: absolute; top: 16px; left: 16px; z-index: 2; background: var(--hover); }
-.ov-close svg { transform: rotate(180deg); }
-.ov-body {
-  position: relative; top: 14px; width: min(460px, 100%); text-align: center;
+  touch-action: none;
   --cover: min(440px, calc(100vw - 64px),
                max(140px, calc(100vh - var(--chrome) - 330px)));
 }
+/* Тёмный фон и фон-обложка рисуются на тёмном фоне — текст читается в обеих темах. */
+.overlay:is([data-bg="cover"], [data-bg="dark"]) {
+  --bg: #0d0d0f; --surface: #1c1c1e; --glass: rgba(28, 28, 30, .72);
+  --text: #f5f5f7; --text2: rgba(245, 245, 247, .7);
+  --hair: rgba(255, 255, 255, .16); --hover: rgba(255, 255, 255, .1);
+  --active: rgba(255, 255, 255, .16);
+  --accent: #0a84ff; --accent-hover: #2a90ff;
+  --accent-soft: rgba(10, 132, 255, .2); --accent-glow: rgba(10, 132, 255, .38);
+  --on-accent: #ffffff;
+  color-scheme: dark;
+}
+.overlay[data-bg="dark"] { background: #0d0d0f; }
+/* Заливка с запасом за края: blur(70px) и анимация масштаба не должны
+   обнажать фон окна полосами по периметру. */
+.ov-bg {
+  position: absolute; inset: -160px; background-size: cover; background-position: center;
+  transition: opacity .3s ease, filter .3s ease; pointer-events: none;
+}
+.ov-shade { position: absolute; inset: 0; pointer-events: none; }
+.ov-glow { position: absolute; inset: -12%; pointer-events: none; transition: opacity .3s ease; }
+.overlay[data-bg="ambient"] .ov-bg { filter: blur(70px) saturate(1.35) brightness(.92); opacity: .42; }
+:root[data-theme="dark"] .overlay[data-bg="ambient"] .ov-bg { opacity: .34; }
+/* медленный дрейф эмбиент-фона: останавливается на паузе, в скрытой вкладке
+   и при prefers-reduced-motion (глобальный блок в конце таблицы) */
+@keyframes ov-drift {
+  from { transform: scale(1.05) translate3d(-1.6%, -1%, 0) rotate(-1deg); }
+  to { transform: scale(1.11) translate3d(1.6%, 1%, 0) rotate(1deg); }
+}
+@keyframes ov-breathe {
+  from { opacity: .5; transform: scale(.96); }
+  to { opacity: 1; transform: scale(1.06); }
+}
+.overlay:not([hidden])[data-bg="ambient"] .ov-bg { animation: ov-drift 26s ease-in-out infinite alternate; }
+.overlay:not([hidden])[data-bg="ambient"] .ov-glow { animation: ov-breathe 14s ease-in-out infinite alternate; }
+.overlay.ov-paused[data-bg="ambient"] .ov-bg,
+.overlay.ov-paused[data-bg="ambient"] .ov-glow { animation-play-state: paused; }
+.overlay[data-bg="ambient"] .ov-glow {
+  background:
+    radial-gradient(60% 55% at 12% 10%, var(--accent-glow), transparent 68%),
+    radial-gradient(55% 50% at 88% 88%, var(--accent-glow), transparent 70%);
+  opacity: .9;
+}
+.overlay[data-bg="blur"] .ov-bg { filter: blur(48px) brightness(.82); opacity: .55; }
+:root[data-theme="dark"] .overlay[data-bg="blur"] .ov-bg { opacity: .42; }
+.overlay[data-bg="blur"] .ov-glow { opacity: 0; }
+.overlay[data-bg="cover"] .ov-bg { inset: 0; filter: none; opacity: 1; }
+.overlay[data-bg="cover"] .ov-shade {
+  background: linear-gradient(to bottom, rgba(8, 8, 10, .28), rgba(8, 8, 10, .6) 60%, rgba(8, 8, 10, .82));
+}
+.overlay[data-bg="cover"] .ov-glow { opacity: 0; }
+.overlay[data-bg="dark"] .ov-bg, .overlay[data-bg="dark"] .ov-shade { display: none; }
+.overlay[data-bg="dark"] .ov-glow {
+  background:
+    radial-gradient(70% 60% at 50% 0%, var(--accent-glow), transparent 70%),
+    radial-gradient(60% 55% at 15% 100%, var(--accent-glow), transparent 72%);
+  opacity: .55;
+}
+.ov-close { position: absolute; top: 16px; left: 16px; z-index: 4; background: var(--hover); }
+.ov-close svg { transform: rotate(180deg); }
+
+/* кнопка оформления в правом верхнем углу и её меню */
+.ov-menu { position: absolute; top: 16px; right: 16px; z-index: 4; background: var(--hover); }
+.ov-menu[aria-expanded="true"] { background: var(--active); color: var(--accent); }
+.ov-pop {
+  position: absolute; top: 64px; right: 16px; z-index: 5;
+  width: min(300px, calc(100vw - 32px)); padding: 14px;
+  max-height: calc(100vh - var(--chrome) - 80px); overflow-y: auto;
+  background: var(--surface); border: 1px solid var(--hair); border-radius: 16px;
+  box-shadow: var(--card-shadow); touch-action: pan-y;
+  animation: ov-fade .16s ease both;
+}
+@keyframes ov-fade { from { opacity: 0; } }
+.ov-pop-title {
+  margin: 0 2px 8px; font-size: calc(11px * var(--text-scale, 1)); font-weight: 700;
+  letter-spacing: .07em; text-transform: uppercase; color: var(--text2);
+}
+.ov-pop-title:not(:first-child) { margin-top: 14px; }
+.ov-pop-note { margin: 8px 2px 0; font-size: calc(12px * var(--text-scale, 1)); color: var(--text2); }
+.ov-opts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.ov-opt {
+  display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 10px;
+  text-align: left; font-size: calc(13px * var(--text-scale, 1)); color: var(--text);
+  transition: background .12s;
+}
+.ov-opt:hover { background: var(--hover); }
+.ov-opt[aria-pressed="true"] { background: var(--accent-soft); font-weight: 600; }
+.mini {
+  position: relative; width: 34px; height: 24px; flex: none; border-radius: 5px; overflow: hidden;
+  background: var(--hover); box-shadow: inset 0 0 0 1px var(--hair);
+}
+.mini::before, .mini::after { content: ""; position: absolute; }
+.mini-center::before { left: 50%; top: 4px; width: 14px; height: 14px; transform: translateX(-50%); border-radius: 3px; background: var(--accent); opacity: .8; }
+.mini-center::after { left: 50%; bottom: 2px; width: 16px; height: 2px; transform: translateX(-50%); border-radius: 1px; background: var(--text2); opacity: .55; }
+.mini-side::before { left: 4px; top: 4px; width: 13px; height: 16px; border-radius: 3px; background: var(--accent); opacity: .8; }
+.mini-side::after { right: 4px; top: 6px; width: 11px; height: 2px; border-radius: 1px; background: var(--text2); opacity: .6; box-shadow: 0 5px 0 var(--text2), 0 10px 0 var(--text2); }
+.mini-cover::before { inset: 0; background: linear-gradient(135deg, var(--accent), var(--accent-hover)); opacity: .85; }
+.mini-cover::after { left: 4px; bottom: 4px; right: 4px; height: 2px; border-radius: 1px; background: rgba(255,255,255,.75); }
+.mini-card::before { inset: 2px; border-radius: 4px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--hair); }
+.mini-card::after { left: 6px; top: 7px; width: 8px; height: 10px; border-radius: 2px; background: var(--accent); opacity: .85; box-shadow: 8px 1px 0 -1px var(--text2); }
+.mini-ambient::before { inset: 0; opacity: .7; background: radial-gradient(circle at 25% 25%, var(--accent), transparent 70%), radial-gradient(circle at 80% 80%, var(--accent-hover), transparent 70%); }
+.mini-blur::before { inset: -4px; opacity: .75; background: linear-gradient(120deg, var(--accent), var(--text2)); filter: blur(5px); }
+.mini-bg-cover::before { inset: 0; opacity: .9; background: linear-gradient(135deg, var(--accent), var(--accent-hover)); }
+.mini-bg-dark::before { inset: 0; background: #0d0d0f; }
+.mini-bg-dark::after { left: 50%; top: 50%; width: 18px; height: 10px; transform: translate(-50%, -50%); border-radius: 50%; background: var(--accent); filter: blur(5px); opacity: .7; }
+.ov-help-btn {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  margin-top: 12px; padding: 10px 8px 4px;
+  border-top: 1px solid var(--hair); border-radius: 0 0 10px 10px;
+  text-align: left; font-size: calc(13px * var(--text-scale, 1)); color: var(--text);
+  transition: background .12s;
+}
+.ov-help-btn:hover { background: var(--hover); }
+.ov-help-btn svg { width: 17px; height: 17px; flex: none; fill: currentColor; }
+.ov-help-btn kbd { margin-left: auto; }
+
+.ov-body {
+  position: relative; top: 14px; width: min(540px, 100%); text-align: center;
+  display: flex; flex-direction: column; align-items: center;
+  animation: ov-in .26s cubic-bezier(.2, .8, .2, 1) both;
+}
+@keyframes ov-in { from { opacity: 0; transform: translateY(10px) scale(.985); } }
+.ov-info { width: 100%; min-width: 0; }
 .ov-cover {
-  position: relative;
+  position: relative; flex: none;
   width: var(--cover); height: var(--cover); margin: 0 auto; border-radius: 18px;
   display: grid; place-items: center; overflow: hidden;
   background-size: cover; background-position: center;
-  color: rgba(255,255,255,.9); font-size: 56px; font-weight: 700;
+  color: rgba(255,255,255,.9); font-size:calc(56px * var(--text-scale, 1)); font-weight: 700;
   box-shadow: 0 18px 60px rgba(0,0,0,.35);
 }
 .ov-cover[data-clickable="true"] { cursor: pointer; }
@@ -535,7 +753,7 @@ input[type="range"]::-moz-range-thumb {
 .ov-title {
   display: block; width: 100%; max-width: 100%; margin: 0; padding: 2px 8px;
   border: 0; border-radius: 8px; background: none; color: inherit;
-  font: inherit; font-size: clamp(19px, 4.6vw, 23px); font-weight: 700;
+  font: inherit; font-size:calc(clamp(19px, 4.6vw, 23px) * var(--text-scale, 1)); font-weight: 700;
   letter-spacing: -.02em; line-height: 1.25; text-align: center;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
@@ -546,7 +764,7 @@ input[type="range"]::-moz-range-thumb {
 .ov-artist {
   display: block; max-width: 100%; margin: 2px auto 0; padding: 1px 8px;
   border: 0; border-radius: 7px; background: none;
-  font: inherit; font-size: 14.5px; color: var(--text2);
+  font: inherit; font-size:calc(14.5px * var(--text-scale, 1)); color: var(--text2);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .ov-artist[hidden] { display: none; }
@@ -554,36 +772,109 @@ input[type="range"]::-moz-range-thumb {
 .ov-artist[data-clickable="true"]:hover {
   text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px;
 }
-.ov-scrub { margin-top: 14px; display: flex; align-items: center; gap: 10px; }
-.ov-scrub input { flex: 1; }
-.ov-scrub .times { font-size: 12px; color: var(--text2); font-variant-numeric: tabular-nums; min-width: 4ch; }
+.ov-scrub { width: 100%; margin-top: 14px; display: flex; align-items: center; gap: 10px; }
+.ov-scrub input { flex: 1; min-width: 0; }
+.ov-scrub .times { font-size:calc(12px * var(--text-scale, 1)); color: var(--text2); font-variant-numeric: tabular-nums;
+                  min-width: 4ch; white-space: nowrap; }
 .ov-transport { display: flex; align-items: center; justify-content: center; gap: 20px; margin-top: 12px; }
 .ov-transport .iconbtn { width: 42px; height: 42px; }
 .ov-transport .iconbtn svg { width: 21px; height: 21px; }
 .ov-transport .iconbtn.main { width: 58px; height: 58px; background: var(--text); color: var(--bg); }
 .ov-transport .iconbtn.main svg { width: 27px; height: 27px; }
-.ov-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 16px; }
+.ov-foot { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 16px; }
 .ov-foot-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .ov-foot .vol { flex: 1; justify-content: flex-end; min-width: 0; }
 .ov-foot .vol input { flex: 1; width: auto; min-width: 60px; }
-.ov-format { font-size: 12px; font-weight: 700; letter-spacing: .05em; color: var(--text2);
+.ov-format { font-size:calc(12px * var(--text-scale, 1)); font-weight: 700; letter-spacing: .05em; color: var(--text2);
              font-variant-numeric: tabular-nums; white-space: nowrap;
              overflow: hidden; text-overflow: ellipsis; }
 
+/* ---- раскладки: бок о бок и карточка ---- */
+.overlay[data-layout="side"] { --cover: min(420px, 40vw, max(160px, calc(100vh - var(--chrome) - 120px))); }
+.overlay[data-layout="card"] { --cover: min(300px, 32vw, max(140px, calc(100vh - var(--chrome) - 170px))); }
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-body {
+  width: min(960px, 100%); top: 0; text-align: left;
+  display: grid; grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas:
+    "cover titles"
+    "cover scrub"
+    "cover transport"
+    "cover foot";
+  gap: 0 clamp(20px, 4vw, 52px); align-items: center;
+}
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-cover { grid-area: cover; margin: 0; align-self: center; }
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-titles { grid-area: titles; margin-top: 0; }
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-scrub { grid-area: scrub; }
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-transport { grid-area: transport; }
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-foot { grid-area: foot; }
+.overlay[data-layout="card"] .ov-body {
+  width: min(880px, 100%); gap: clamp(18px, 3vw, 32px);
+  padding: clamp(16px, 2.6vw, 26px);
+  background: var(--glass); border: 1px solid var(--hair); border-radius: 26px;
+  box-shadow: 0 22px 70px rgba(0,0,0,.32);
+  -webkit-backdrop-filter: saturate(1.5) blur(24px);
+  backdrop-filter: saturate(1.5) blur(24px);
+}
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-cover { margin: 0; }
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-titles { margin-top: 0; }
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-title { text-align: left; padding-left: 0; }
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-artist { margin: 2px 0 0; padding-left: 0; }
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-transport { justify-content: flex-start; }
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-foot { justify-content: space-between; gap: 22px; }
+.overlay:is([data-layout="side"], [data-layout="card"]) .ov-foot .vol { flex: 0 1 240px; justify-content: flex-end; }
+
+/* ---- раскладка «Обложка»: обложка на весь экран, элементы снизу ---- */
+.overlay[data-layout="cover"] { align-items: flex-end; padding-bottom: clamp(22px, 5vh, 54px); }
+.overlay[data-layout="cover"] .ov-cover { display: none; }
+.overlay[data-layout="cover"] .ov-body { top: 0; width: min(680px, 100%); }
+.overlay[data-layout="cover"] .ov-titles { margin-top: 0; }
+.overlay[data-layout="cover"] .ov-title { text-shadow: 0 2px 18px rgba(0,0,0,.45); }
+.overlay[data-layout="cover"] .ov-foot .vol { flex: 1; }
+.overlay[data-layout="cover"] .ov-foot .vol input { max-width: 180px; }
+
 /* низкое окно: плеер сжимается, а не обрезается */
 @media (max-height: 640px) {
-  .overlay { padding: 10px 18px; }
-  .ov-body { top: 10px; --cover: min(440px, calc(100vw - 56px),
-                 max(140px, calc(100vh - var(--chrome) - 240px))); }
+  .overlay {
+    padding: 10px 18px;
+    --cover: min(440px, calc(100vw - 56px), max(140px, calc(100vh - var(--chrome) - 240px)));
+  }
+  .overlay[data-layout="side"] { --cover: min(360px, 36vw, max(130px, calc(100vh - var(--chrome) - 70px))); }
+  .overlay[data-layout="card"] { --cover: min(240px, 28vw, max(120px, calc(100vh - var(--chrome) - 120px))); }
+  .ov-body { top: 10px; }
   .ov-titles { margin-top: 10px; }
-  .ov-title { font-size: 18px; }
-  .ov-artist { font-size: 13.5px; }
+  .ov-title { font-size:calc(18px * var(--text-scale, 1)); }
+  .ov-artist { font-size:calc(13.5px * var(--text-scale, 1)); }
   .ov-scrub { margin-top: 8px; }
   .ov-transport { margin-top: 6px; gap: 16px; }
   .ov-transport .iconbtn { width: 36px; height: 36px; }
   .ov-transport .iconbtn.main { width: 48px; height: 48px; }
   .ov-transport .iconbtn.main svg { width: 22px; height: 22px; }
   .ov-foot { margin-top: 8px; }
+}
+@media (max-width: 760px) {
+  .overlay { --cover: min(340px, calc(100vw - 64px), max(120px, calc(100vh - var(--chrome) - 330px))); }
+  .overlay:is([data-layout="side"], [data-layout="card"]) {
+    --cover: min(340px, calc(100vw - 64px), max(120px, calc(100vh - var(--chrome) - 340px)));
+  }
+  .overlay:is([data-layout="side"], [data-layout="card"]) .ov-body {
+    display: flex; flex-direction: column; align-items: center; gap: 0;
+    width: min(460px, 100%); padding: 54px 0 0; background: none; border: 0;
+    box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none;
+    text-align: center; top: 0;
+  }
+  /* место под верхнюю панель с кнопками, чтобы она не наезжала на обложку */
+  .ov-body { top: 0; padding-top: 54px; }
+  .overlay:is([data-layout="side"], [data-layout="card"]) .ov-cover { margin: 0 auto; }
+  .overlay:is([data-layout="side"], [data-layout="card"]) .ov-titles { margin-top: 18px; }
+  .overlay:is([data-layout="side"], [data-layout="card"]) .ov-title { text-align: center; padding-left: 8px; }
+  .overlay:is([data-layout="side"], [data-layout="card"]) .ov-artist { margin: 2px auto 0; padding-left: 8px; }
+  .overlay:is([data-layout="side"], [data-layout="card"]) .ov-transport { justify-content: center; }
+  .overlay:is([data-layout="side"], [data-layout="card"]) .ov-foot { justify-content: space-between; gap: 16px; }
+  .overlay:is([data-layout="side"], [data-layout="card"]) .ov-foot .vol { flex: 1; justify-content: flex-end; }
+  .ov-pop {
+    top: 64px; right: 12px;
+    width: min(300px, calc(100vw - 24px)); max-height: calc(100vh - var(--chrome) - 84px);
+  }
 }
 
 /* ============================ мобильная раскладка ============================ */
@@ -610,9 +901,9 @@ input[type="range"]::-moz-range-thumb {
     backdrop-filter: saturate(1.8) blur(22px);
     border-bottom: 1px solid var(--hair);
   }
-  .topbar b { font-size: 16px; }
+  .topbar b { font-size:calc(16px * var(--text-scale, 1)); }
   .topbar .st { margin-left: auto; display: flex; align-items: center; gap: 7px;
-                font-size: 13px; color: var(--text2); }
+                font-size:calc(13px * var(--text-scale, 1)); color: var(--text2); }
   .topbar .st .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text2); opacity: .5; }
   .topbar .st.on .dot { background: #30d158; opacity: 1; }
   .topbar .st.busy .dot { background: var(--accent); opacity: 1; animation: pulse 1.1s ease infinite; }
@@ -665,6 +956,11 @@ input[type="range"]::-moz-range-thumb {
   <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.2 5 12 10.8 17.8 5a1 1 0 1 1 1.4 1.4L13.4 12l5.8 5.8a1 1 0 1 1-1.4 1.4L12 13.4l-5.8 5.8a1 1 0 1 1-1.4-1.4L10.6 12 4.8 6.2A1 1 0 0 1 6.2 5z"/></symbol>
   <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9.3 18.7a1 1 0 0 1 0-1.4L14.6 12 9.3 6.7a1 1 0 1 1 1.4-1.4l6 6a1 1 0 0 1 0 1.4l-6 6a1 1 0 0 1-1.4 0z"/></symbol>
   <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h4a1 1 0 1 1 0 2H5v3a1 1 0 0 1-1 1zm16 0a1 1 0 0 1-1-1V5h-3a1 1 0 1 1 0-2h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1zM4 15a1 1 0 0 1 1 1v3h3a1 1 0 1 1 0 2H4a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1zm16 0a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 1 1 0-2h3v-3a1 1 0 0 1 1-1z"/></symbol>
+  <symbol id="i-layout" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="7.5" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="13.5" y="4.5" width="7" height="6.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="13.5" y="13.5" width="7" height="6" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-bg" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4.5 17.2l4.8-4.8 3.7 3.7 2.4-2.4 4.1 4.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><circle cx="15.5" cy="8.5" r="1.4"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20zm0 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm.1 2.6c2 0 3.5 1.3 3.5 3.2 0 1.3-.6 2.1-1.8 2.8-.9.6-1.1.9-1.1 1.8v.4h-1.9v-.5c0-1.5.5-2.3 1.7-3 .9-.6 1.2-1 1.2-1.6 0-.8-.7-1.4-1.6-1.4-1 0-1.6.6-1.7 1.6H8.6c.1-2 1.6-3.3 3.5-3.3zm-.8 10.8h2v2h-2v-2z"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zm17.71-10.21a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></symbol>
+<symbol id="i-vol-mute" viewBox="0 0 24 24"><path d="M4 9.5A1.5 1.5 0 0 1 5.5 8H8l4.4-3.8c.7-.6 1.6-.1 1.6.8v14c0 .9-1 1.4-1.6.8L8 16H5.5A1.5 1.5 0 0 1 4 14.5v-5z"/><path d="M16.6 9.4l4.6 5.2m0-5.2l-4.6 5.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
   <symbol id="i-win-min" viewBox="0 0 10 10"><path d="M2 4.5h6v1H2z"/></symbol>
   <symbol id="i-win-max" viewBox="0 0 10 10"><path d="M2 2h6v6H2V2zm1 1v4h4V3H3z"/></symbol>
   <symbol id="i-win-restore" viewBox="0 0 10 10"><path d="M3 3V1.5h5.5V7H7v1.5H1.5V3H3zm1 0h3v3H4V3zM2.5 4v4H6V7H3.5V4h-1z"/></symbol>
@@ -785,18 +1081,29 @@ input[type="range"]::-moz-range-thumb {
   </div>
   <div class="np-right">
     <div class="vol">
-      <svg aria-hidden="true"><use href="#i-vol"/></svg>
+      <button type="button" class="mutebtn" id="np-mute" aria-label="Выключить звук" title="Выключить звук (M)" aria-pressed="false"><svg aria-hidden="true"><use href="#i-vol"/></svg></button>
       <input type="range" id="vol" min="0" max="100" value="0" aria-label="Громкость">
       <span class="vol-pct" id="vol-pct">-</span>
     </div>
-    <button class="iconbtn" id="btn-expand" aria-label="Развернуть плеер"><svg><use href="#i-expand"/></svg></button>
+    <button class="iconbtn" id="btn-expand" aria-label="Развернуть плеер" title="Развернуть плеер (F)"><svg><use href="#i-expand"/></svg></button>
   </div>
 </footer>
 
 <!-- полноэкранный плеер -->
-<div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-label="Плеер" aria-hidden="true" hidden>
+<div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-label="Плеер" aria-hidden="true" data-layout="center" data-bg="ambient" hidden>
   <div class="ov-bg" id="ov-bg" aria-hidden="true"></div>
+  <div class="ov-shade" aria-hidden="true"></div>
+  <div class="ov-glow" aria-hidden="true"></div>
   <button class="iconbtn ov-close" id="btn-close" aria-label="Закрыть"><svg><use href="#i-chevron"/></svg></button>
+  <button type="button" class="iconbtn ov-menu" id="ov-menu" aria-label="Оформление плеера и подсказки" title="Оформление и подсказки" aria-expanded="false" aria-controls="ov-pop-menu" aria-haspopup="true"><svg><use href="#i-pencil"/></svg></button>
+  <div class="ov-pop" id="ov-pop-menu" role="group" aria-label="Оформление плеера" hidden>
+    <p class="ov-pop-title">Раскладка</p>
+    <div class="ov-opts" id="ov-layout-opts"></div>
+    <p class="ov-pop-title">Фон плеера</p>
+    <div class="ov-opts" id="ov-bg-opts"></div>
+    <p class="ov-pop-note">«Эмбиент» подстраивает фон под обложку и замирает на паузе.</p>
+    <button type="button" class="ov-help-btn" id="ov-help"><svg aria-hidden="true"><use href="#i-help"/></svg><span>Горячие клавиши</span><kbd>?</kbd></button>
+  </div>
   <div class="ov-body">
     <button type="button" class="ov-cover" id="ov-cover" aria-label="Обложка">♪</button>
     <div class="ov-titles">
@@ -820,13 +1127,26 @@ input[type="range"]::-moz-range-thumb {
         <span class="ov-format" id="ov-format"></span>
       </div>
       <div class="vol">
-        <svg aria-hidden="true"><use href="#i-vol"/></svg>
+        <button type="button" class="mutebtn" id="ov-mute-inline" aria-label="Выключить звук" title="Выключить звук (M)" aria-pressed="false"><svg aria-hidden="true"><use href="#i-vol"/></svg></button>
         <input type="range" id="ov-vol" min="0" max="100" value="0" aria-label="Громкость">
         <span class="vol-pct" id="ov-vol-pct">-</span>
       </div>
     </div>
   </div>
 </div>
+
+<dialog class="help-dialog" id="help-dialog" aria-labelledby="help-title">
+  <div class="help-card">
+    <div class="help-head">
+      <h2 id="help-title">Горячие клавиши</h2>
+      <button type="button" class="iconbtn" id="help-close" aria-label="Закрыть подсказку"><svg><use href="#i-close"/></svg></button>
+    </div>
+    <div class="help-body">
+      <dl class="help-list" id="help-list"></dl>
+      <p class="help-note">В развёрнутом плеере: свайп влево/вправо — предыдущий или следующий трек, свайп вниз — закрыть; колесо мыши меняет громкость на 5%. В полях ввода клавиши не перехватываются.</p>
+    </div>
+  </div>
+</dialog>
 
 <div id="toast" role="status" aria-live="polite"
      style="position:fixed; left:50%; bottom:86px; transform:translateX(-50%);
@@ -946,8 +1266,71 @@ function volText(value, max) {
 }
 function setVolLabels(value, max) {
   const txt = volText(value, max);
-  $("vol-pct").textContent = txt;
-  $("ov-vol-pct").textContent = txt;
+  for (const id of ["vol-pct", "ov-vol-pct"]) {
+    const el = $(id);
+    if (el) el.textContent = txt;
+  }
+  updateMuteButtons(value == null ? null : +value);
+}
+const MUTE_BTNS = ["np-mute", "ov-mute-inline"];
+const VOL_INPUTS = ["vol", "ov-vol"];
+let localVol = null, localVolAt = 0, volSendTimer = 0, volBeforeMute = 50;
+function volumeInputs() { return VOL_INPUTS.map($).filter(Boolean); }
+function maxVolume() { return (S.device || {}).max_volume || 100; }
+function updateMuteButtons(value) {
+  const muted = value != null && +value <= 0;
+  const label = muted ? "Включить звук" : "Выключить звук";
+  for (const id of MUTE_BTNS) {
+    const b = $(id);
+    if (!b) continue;
+    b.setAttribute("aria-pressed", muted ? "true" : "false");
+    b.setAttribute("aria-label", label);
+    b.title = label + " (M)";
+    const use = b.querySelector("use");
+    if (use) use.setAttribute("href", muted ? "#i-vol-mute" : "#i-vol");
+  }
+}
+function applyLocalVolume(value, vmax) {
+  vmax = vmax || maxVolume();
+  const v = clampNum(Math.round(+value || 0), 0, vmax);
+  for (const el of volumeInputs()) {
+    el.max = vmax; el.value = v; setFill(el);
+    el.setAttribute("aria-valuetext", volText(v, vmax));
+  }
+  setVolLabels(v, vmax);
+  localVol = v; localVolAt = Date.now();
+  return v;
+}
+function scheduleVolumeSend(value, delay) {
+  clearTimeout(volSendTimer);
+  volSendTimer = setTimeout(() => {
+    volSendTimer = 0;
+    control("volume", value);
+  }, delay == null ? 120 : delay);
+}
+function stepVolume(delta) {
+  if (!S.connected) return;
+  const vmax = maxVolume();
+  const cur = +$("vol").value;
+  const base = Number.isFinite(cur) ? cur : (S.volume || 0);
+  const val = applyLocalVolume(base + delta, vmax);
+  scheduleVolumeSend(val, 90);
+}
+function toggleMute() {
+  if (!S.connected) return;
+  const vmax = maxVolume();
+  const cur = +$("vol").value || 0;
+  let next;
+  if (cur > 0) {
+    volBeforeMute = cur;
+    next = 0;
+    toast("Звук выключен");
+  } else {
+    next = volBeforeMute > 0 ? Math.min(volBeforeMute, vmax) : Math.round(vmax * 0.4);
+    toast("Звук включён");
+  }
+  applyLocalVolume(next, vmax);
+  scheduleVolumeSend(next, 0);
 }
 function ext(path) {
   const m = /\.([a-z0-9]+)$/i.exec(path || "");
@@ -964,6 +1347,264 @@ function artStyle(name) {
 }
 function setFill(r) {
   r.style.setProperty("--fill", (r.max > 0 ? (r.value / r.max) * 100 : 0) + "%");
+}
+
+/* ======================================================= вид: тема, акцент, масштаб */
+const PREFS_KEY = "hiby_prefs_v1";
+const ACCENT_PRESETS = [
+  { id: "blue",   name: "Синий",       light: "#0066d6", dark: "#0a84ff" },
+  { id: "violet", name: "Фиолетовый",  light: "#6e4bd8", dark: "#9b7bff" },
+  { id: "pink",   name: "Розовый",     light: "#d6337a", dark: "#ff6aa8" },
+  { id: "red",    name: "Красный",     light: "#d92d36", dark: "#ff6369" },
+  { id: "orange", name: "Оранжевый",   light: "#c65a00", dark: "#ff9f40" },
+  { id: "green",  name: "Зелёный",     light: "#1a8a4a", dark: "#32d583" },
+  { id: "teal",   name: "Бирюзовый",   light: "#0b7f86", dark: "#2dd4bf" },
+  { id: "yellow", name: "Жёлтый",      light: "#8a6a00", dark: "#f5c542" },
+];
+const OVERLAY_LAYOUTS = [
+  { id: "center", name: "Центр",     mini: "mini-center" },
+  { id: "side",   name: "Бок о бок", mini: "mini-side" },
+  { id: "cover",  name: "Обложка",   mini: "mini-cover" },
+  { id: "card",   name: "Карточка",  mini: "mini-card" },
+];
+const OVERLAY_BGS = [
+  { id: "ambient", name: "Эмбиент",  mini: "mini-ambient" },
+  { id: "blur",    name: "Блюр",     mini: "mini-blur" },
+  { id: "cover",   name: "Обложка",  mini: "mini-bg-cover" },
+  { id: "dark",    name: "Тёмный",   mini: "mini-bg-dark" },
+];
+const PREF_DEFAULTS = { theme: "system", accent: "auto", textScale: 100, layout: "center", bg: "ambient" };
+const THEMES = [{ id: "system", name: "Системная" }, { id: "light", name: "Светлая" }, { id: "dark", name: "Тёмная" }];
+const darkQuery = typeof window.matchMedia === "function"
+  ? window.matchMedia("(prefers-color-scheme: dark)") : { matches: false };
+
+function loadPrefs() {
+  let raw = {};
+  try { raw = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") || {}; } catch { raw = {}; }
+  const p = Object.assign({}, PREF_DEFAULTS);
+  if (raw && typeof raw === "object") {
+    if (THEMES.some((t) => t.id === raw.theme)) p.theme = raw.theme;
+    if (raw.accent === "auto" || ACCENT_PRESETS.some((a) => a.id === raw.accent)) p.accent = raw.accent;
+    const ts = +raw.textScale;
+    if (ts >= 90 && ts <= 120) p.textScale = Math.round(ts / 5) * 5;
+    if (OVERLAY_LAYOUTS.some((l) => l.id === raw.layout)) p.layout = raw.layout;
+    if (OVERLAY_BGS.some((b) => b.id === raw.bg)) p.bg = raw.bg;
+  }
+  return p;
+}
+let prefs = loadPrefs();
+let coverAccent = null;            // { h, s } из текущей обложки или null
+
+function savePrefs() {
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* приватный режим */ }
+}
+function resolvedTheme() {
+  if (prefs.theme === "light" || prefs.theme === "dark") return prefs.theme;
+  return darkQuery.matches ? "dark" : "light";
+}
+function clampNum(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+
+/* --- цветовые утилиты: HSL, контраст и производные акцента --- */
+function hexToRgb(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+  if (!m) return [0, 0, 0];
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function rgbToHsl(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+  let h = 0;
+  if (d) {
+    if (mx === r) h = ((g - b) / d + 6) % 6;
+    else if (mx === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60;
+  }
+  const l = (mx + mn) / 2;
+  const s = d ? d / (1 - Math.abs(2 * l - 1)) : 0;
+  return [h, s, l];
+}
+function hslToRgb(h, s, l) {
+  h = ((h % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs((h / 60) % 2 - 1));
+  const m = l - c / 2;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
+}
+function relLuminance(rgb) {
+  const f = (c) => {
+    c /= 255;
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * f(rgb[0]) + 0.7152 * f(rgb[1]) + 0.0722 * f(rgb[2]);
+}
+function contrastRatio(a, b) {
+  const la = relLuminance(a), lb = relLuminance(b);
+  const hi = Math.max(la, lb), lo = Math.min(la, lb);
+  return (hi + 0.05) / (lo + 0.05);
+}
+const ACCENT_VARS = ["--accent", "--accent-hover", "--accent-soft", "--accent-glow", "--on-accent"];
+function accentVarsFor(base, theme) {
+  const useDark = theme === "dark";
+  const h = useDark ? base.hDark : base.hLight;
+  const s = clampNum(useDark ? base.sDark : base.sLight, 0.5, 0.86);
+  let l = clampNum(useDark ? base.lDark : base.lLight, 0.2, 0.86);
+  const surface = useDark ? [28, 28, 30] : [255, 255, 255];
+  let rgb = hslToRgb(h, s, l), guard = 0;
+  /* гарантия читаемости акцента как текста на поверхности темы (WCAG AA) */
+  while (contrastRatio(rgb, surface) < 4.5 && guard++ < 18) {
+    const next = clampNum(l + (useDark ? 0.02 : -0.02), 0.16, 0.9);
+    if (next === l) break;
+    l = next; rgb = hslToRgb(h, s, l);
+  }
+  const hover = hslToRgb(h, s, clampNum(l + 0.05, 0.16, 0.92));
+  const onAccent = contrastRatio(rgb, [255, 255, 255]) >= contrastRatio(rgb, [16, 16, 18])
+    ? "#ffffff" : "#101012";
+  return {
+    "--accent": "rgb(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + ")",
+    "--accent-hover": "rgb(" + hover[0] + "," + hover[1] + "," + hover[2] + ")",
+    "--accent-soft": "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + (useDark ? 0.2 : 0.12) + ")",
+    "--accent-glow": "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + (useDark ? 0.38 : 0.32) + ")",
+    "--on-accent": onAccent,
+  };
+}
+function paintAccentVars(el, vars) {
+  for (const k of ACCENT_VARS) {
+    if (vars) el.style.setProperty(k, vars[k]);
+    else el.style.removeProperty(k);
+  }
+}
+function resolveAccentBase() {
+  if (prefs.accent === "auto") {
+    if (!coverAccent) return null;
+    return { hLight: coverAccent.h, sLight: coverAccent.s, lLight: 0.44,
+             hDark: coverAccent.h, sDark: coverAccent.s, lDark: 0.66 };
+  }
+  const p = ACCENT_PRESETS.find((x) => x.id === prefs.accent);
+  if (!p) return null;
+  const [hl, sl, ll] = rgbToHsl.apply(null, hexToRgb(p.light));
+  const [hd, sd, ld] = rgbToHsl.apply(null, hexToRgb(p.dark));
+  return { hLight: hl, sLight: sl, lLight: ll, hDark: hd, sDark: sd, lDark: ld };
+}
+function applyAccent() {
+  const base = resolveAccentBase();
+  paintAccentVars(document.documentElement, base ? accentVarsFor(base, resolvedTheme()) : null);
+  const ov = $("overlay");
+  if (ov) {
+    const darkBg = prefs.bg === "cover" || prefs.bg === "dark";
+    paintAccentVars(ov, base && darkBg ? accentVarsFor(base, "dark") : null);
+  }
+}
+function setCoverAccent(acc) {
+  const same = (!acc && !coverAccent) ||
+    (acc && coverAccent && acc.h === coverAccent.h && acc.s === coverAccent.s);
+  coverAccent = acc;
+  if (!same && prefs.accent === "auto") applyAccent();
+}
+
+/* --- акцент из обложки: доминирующий насыщенный оттенок, без внешних библиотек --- */
+const accentCache = new Map();
+function extractCoverAccent(url, img) {
+  let acc = accentCache.has(url) ? accentCache.get(url) : undefined;
+  if (acc === undefined) {
+    acc = null;
+    try {
+      const size = 40, cv = document.createElement("canvas");
+      cv.width = cv.height = size;
+      const ctx = cv.getContext("2d", { willReadFrequently: true });
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, size, size);
+        const px = ctx.getImageData(0, 0, size, size).data;
+        const BINS = 24;
+        const w = new Array(BINS).fill(0);
+        const sum = Array.from({ length: BINS }, () => [0, 0, 0, 0]);
+        for (let i = 0; i < px.length; i += 4) {
+          if (px[i + 3] < 128) continue;
+          const r = px[i], g = px[i + 1], b = px[i + 2];
+          const mx = Math.max(r, g, b), mn = Math.min(r, g, b), c = mx - mn;
+          if (c < 24) continue;
+          const sat = c / (mx || 1);
+          const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+          if (sat < 0.22 || lum < 0.07 || lum > 0.95) continue;
+          let h;
+          if (mx === r) h = ((g - b) / c + 6) % 6;
+          else if (mx === g) h = (b - r) / c + 2;
+          else h = (r - g) / c + 4;
+          h *= 60;
+          const bin = Math.min(BINS - 1, Math.floor(h / (360 / BINS)));
+          const weight = sat * sat * (1 - Math.abs(lum - 0.5));
+          w[bin] += weight;
+          const s = sum[bin];
+          s[0] += r * weight; s[1] += g * weight; s[2] += b * weight; s[3] += weight;
+        }
+        let total = 0, best = -1, bestW = 0;
+        for (let i = 0; i < BINS; i++) {
+          total += w[i];
+          const score = w[i] + 0.5 * w[(i + BINS - 1) % BINS] + 0.5 * w[(i + 1) % BINS];
+          if (score > bestW) { bestW = score; best = i; }
+        }
+        if (total > 6 && best >= 0 && bestW > 2) {
+          let rr = 0, gg = 0, bb = 0, ww = 0;
+          for (const k of [(best + BINS - 1) % BINS, best, (best + 1) % BINS]) {
+            rr += sum[k][0]; gg += sum[k][1]; bb += sum[k][2]; ww += sum[k][3];
+          }
+          if (ww > 0) {
+            const hsl = rgbToHsl(rr / ww, gg / ww, bb / ww);
+            acc = { h: hsl[0], s: hsl[1] };
+          }
+        }
+      }
+    } catch { acc = null; }   // canvas недоступен (например, чужая обложка) — откат на нейтральный
+    if (url) accentCache.set(url, acc);
+  }
+  setCoverAccent(acc);
+}
+
+function applyPrefs() {
+  const root = document.documentElement;
+  root.dataset.theme = resolvedTheme();
+  root.style.setProperty("--text-scale", String(prefs.textScale / 100));
+  const ov = $("overlay");
+  if (ov) {
+    ov.dataset.layout = prefs.layout;
+    ov.dataset.bg = prefs.bg;
+  }
+  applyAccent();
+  syncOverlayMenus();
+  syncPrefControls();
+}
+function setPref(key, value) {
+  if (!(key in PREF_DEFAULTS) || prefs[key] === value) return;
+  prefs[key] = value;
+  savePrefs();
+  applyPrefs();
+}
+function syncPrefControls() {
+  const nodes = document.querySelectorAll("[data-pref][data-value]");
+  for (const el of nodes) {
+    const on = prefs[el.dataset.pref] === el.dataset.value;
+    el.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  const ranges = document.querySelectorAll("input[data-pref-range]");
+  for (const el of ranges) {
+    const k = el.dataset.prefRange;
+    if (document.activeElement !== el) el.value = prefs[k];
+    const out = el.parentElement && el.parentElement.querySelector(".pref-value");
+    if (out) out.textContent = prefs[k] + "%";
+  }
+}
+if (typeof darkQuery.addEventListener === "function") {
+  darkQuery.addEventListener("change", () => { if (prefs.theme === "system") applyPrefs(); });
+} else if (typeof darkQuery.addListener === "function") {
+  darkQuery.addListener(() => { if (prefs.theme === "system") applyPrefs(); });
 }
 
 /* ======================================================= обложки из сети */
@@ -1170,14 +1811,15 @@ function render(s) {
 
   const d = s.device || {};
   const vmax = d.max_volume || 100;
-  for (const id of ["vol", "ov-vol"]) {
-    const v = $(id);
+  if (localVol != null && s.volume === localVol) localVol = null;
+  const volShown = (localVol != null && Date.now() - localVolAt < 1500) ? localVol : s.volume;
+  for (const v of volumeInputs()) {
     v.max = vmax;
-    if (s.volume != null && document.activeElement !== v) { v.value = s.volume; setFill(v); }
+    if (volShown != null && document.activeElement !== v) { v.value = volShown; setFill(v); }
     v.setAttribute("aria-valuetext", volText(v.value, vmax));
   }
-  const activeVol = [$("vol"), $("ov-vol")].find(v => v === document.activeElement);
-  setVolLabels(activeVol ? +activeVol.value : s.volume, vmax);
+  const activeVol = volumeInputs().find(v => v === document.activeElement);
+  setVolLabels(activeVol ? +activeVol.value : volShown, vmax);
 
   if (s.progress != null && (s.progress !== prev.progress || s.progress_at !== prev.progress_at)) {
     posBase = s.progress; posAt = performance.now();
@@ -1198,7 +1840,8 @@ function render(s) {
   const fmtBadge = formatBadge(m);
   $("ov-format").textContent = fmtBadge;
   for (const k of ["btn-prev", "btn-play", "btn-next", "btn-mode"]) $(k).disabled = !linked;
-  for (const k of ["ov-prev", "ov-play", "ov-next", "ov-mode", "seek", "vol", "ov-seek", "ov-vol"])
+  for (const k of ["ov-prev", "ov-play", "ov-next", "ov-mode", "seek", "vol", "ov-seek", "ov-vol",
+                   ...MUTE_BTNS])
     $(k).disabled = !linked;
   if (s.uuid !== prev.uuid) markPlaying();
   const qState = s.queue || { items: null, pos: -1, owner: false, count: 0, version: -1 };
@@ -1215,6 +1858,7 @@ function render(s) {
   updateFavButton();
   if (linked && (!prev.connected || s.uuid !== prev.uuid)) loadFavourites();
   updateScan();
+  syncOverlayAnimation();
   tick();
 }
 
@@ -1263,6 +1907,7 @@ function tryCoverChain(chain, i, token) {
       el.textContent = "♪";
     }
     $("ov-bg").style.backgroundImage = "";
+    setCoverAccent(null);
     return;
   }
   const url = coverUrl(chain[i]), probe = new Image();
@@ -1274,6 +1919,7 @@ function tryCoverChain(chain, i, token) {
       el.textContent = "";
     }
     $("ov-bg").style.backgroundImage = "url(" + url + ")";
+    extractCoverAccent(url, probe);
   };
   probe.onerror = () => {
     if (token === coverGeneration) tryCoverChain(chain, i + 1, token);
@@ -1358,24 +2004,28 @@ function bindSeek(id) {
 }
 bindSeek("seek"); bindSeek("ov-seek");
 
-let volTimer;
 function bindVol(id) {
   const v = $(id);
+  if (!v) return;
   v.addEventListener("input", () => {
-    setFill(v);
-    const other = $(id === "vol" ? "ov-vol" : "vol");
-    if (document.activeElement !== other) { other.value = v.value; setFill(other); }
-    setVolLabels(+v.value, +v.max || 100);
-    clearTimeout(volTimer);
-    volTimer = setTimeout(() => control("volume", +v.value), 150);
+    const val = applyLocalVolume(+v.value, +v.max || maxVolume());
+    scheduleVolumeSend(val, 150);
   });
 }
 bindVol("vol"); bindVol("ov-vol");
+for (const id of MUTE_BTNS) {
+  const b = $(id);
+  if (b) b.onclick = toggleMute;
+}
 
 function isTypingTarget(t) {
   if (!t || !t.tagName) return false;
   if (t.isContentEditable) return true;
-  return /^(INPUT|TEXTAREA|SELECT|OPTION)$/.test(t.tagName);
+  if (t.tagName === "INPUT") {
+    const type = (t.type || "text").toLowerCase();
+    return !/^(range|checkbox|radio|button|submit|reset|file|color)$/.test(type);
+  }
+  return /^(TEXTAREA|SELECT|OPTION)$/.test(t.tagName);
 }
 function isButtonTarget(t) {
   if (!t || typeof t.closest !== "function") return false;
@@ -1384,25 +2034,253 @@ function isButtonTarget(t) {
 function isArrowControl(t) {
   if (isTypingTarget(t)) return true;
   if (!t || typeof t.closest !== "function") return false;
+  if (t.tagName === "INPUT" && (t.type || "").toLowerCase() === "range") return true;
   return !!t.closest('[role="slider"], [role="menu"], [role="menuitem"], ' +
     '[role="listbox"], [role="option"], [role="tablist"], [role="tab"], [contenteditable="true"]');
 }
+
+/* ---- меню оформления и жесты развёрнутого плеера ---- */
+let ovPop = null;
+function setOverlayPop(open) {
+  const next = open ? "menu" : null;
+  if (ovPop === next) return;
+  ovPop = next;
+  const btn = $("ov-menu");
+  if (btn) btn.setAttribute("aria-expanded", ovPop ? "true" : "false");
+  const pop = $("ov-pop-menu");
+  if (pop) pop.hidden = !ovPop;
+}
+function closeOverlayPops() { setOverlayPop(false); }
+function syncOverlayAnimation() {
+  const ov = $("overlay");
+  if (!ov) return;
+  ov.classList.toggle("ov-paused", !!document.hidden || S.play_state !== 1);
+}
+function overlayOptionButton(group, opt) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "ov-opt";
+  b.dataset.pref = group;
+  b.dataset.value = opt.id;
+  b.setAttribute("aria-pressed", prefs[group] === opt.id ? "true" : "false");
+  b.title = opt.name;
+  const mini = document.createElement("span");
+  mini.className = "mini " + opt.mini;
+  mini.setAttribute("aria-hidden", "true");
+  const name = document.createElement("span");
+  name.textContent = opt.name;
+  b.append(mini, name);
+  b.onclick = () => setPref(group, opt.id);
+  return b;
+}
+function buildOverlayMenus() {
+  const layout = $("ov-layout-opts"), bg = $("ov-bg-opts");
+  if (layout && !layout.childElementCount) {
+    for (const opt of OVERLAY_LAYOUTS) layout.append(overlayOptionButton("layout", opt));
+  }
+  if (bg && !bg.childElementCount) {
+    for (const opt of OVERLAY_BGS) bg.append(overlayOptionButton("bg", opt));
+  }
+}
+function syncOverlayMenus() {
+  const layout = OVERLAY_LAYOUTS.find((o) => o.id === prefs.layout);
+  const bg = OVERLAY_BGS.find((o) => o.id === prefs.bg);
+  const btn = $("ov-menu");
+  if (!btn) return;
+  const parts = [];
+  if (layout) parts.push("раскладка: " + layout.name);
+  if (bg) parts.push("фон: " + bg.name);
+  btn.title = "Оформление" + (parts.length ? " (" + parts.join(", ") + ")" : "");
+}
+let wheelSum = 0, wheelAt = 0;
+function onOverlayWheel(e) {
+  const ov = $("overlay");
+  if (!ov || ov.hidden) return;
+  e.preventDefault();
+  if (!S.connected) return;
+  const dy = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
+  if ((dy < 0) !== (wheelSum < 0)) wheelSum = 0;
+  wheelSum += dy;
+  const now = performance.now();
+  if (Math.abs(wheelSum) >= 90 && now - wheelAt > 90) {
+    stepVolume(wheelSum < 0 ? 5 : -5);
+    wheelSum = 0; wheelAt = now;
+  }
+}
+let ovSwipe = null;
+function initOverlayUI() {
+  buildOverlayMenus();
+  const menuBtn = $("ov-menu");
+  if (menuBtn) menuBtn.onclick = () => setOverlayPop(!ovPop);
+  const helpBtn = $("ov-help");
+  if (helpBtn) helpBtn.onclick = () => { closeOverlayPops(); openHelp(); };
+  const ov = $("overlay");
+  ov.addEventListener("wheel", onOverlayWheel, { passive: false });
+  ov.addEventListener("pointerdown", (e) => {
+    if (e.pointerType !== "touch" || !e.target.closest) return;
+    if (e.target.closest("input, .ov-menu, .ov-pop, .ov-close")) return;
+    ovSwipe = { x: e.clientX, y: e.clientY, t: performance.now(), id: e.pointerId };
+  });
+  ov.addEventListener("pointerup", (e) => {
+    if (!ovSwipe || e.pointerId !== ovSwipe.id) return;
+    const dx = e.clientX - ovSwipe.x, dy = e.clientY - ovSwipe.y;
+    const dt = performance.now() - ovSwipe.t;
+    ovSwipe = null;
+    if (dt > 800) return;
+    const ax = Math.abs(dx), ay = Math.abs(dy);
+    if (ax > 56 && ax > ay * 1.35) {
+      if (S.connected) control(dx < 0 ? "next" : "prev");
+    } else if (dy > 72 && ay > ax * 1.25) {
+      setOverlay(false);
+    }
+  });
+  ov.addEventListener("pointercancel", () => { ovSwipe = null; });
+}
+
+/* ---- подсказка по горячим клавишам ---- */
+const HELP_ROWS = [
+  [["Space"], "Играть / пауза"],
+  [["Ctrl", "P"], "Играть / пауза"],
+  [["←", "→"], "Перемотка на 10 секунд"],
+  [["↑", "↓"], "Громкость на 2%"],
+  [["Shift", "←", "→"], "Предыдущий / следующий трек"],
+  [["[", "]"], "Предыдущий / следующий трек"],
+  [["Ctrl", "←", "→"], "Предыдущий / следующий трек"],
+  [["M"], "Выключить / включить звук"],
+  [["L"], "Нравится / убрать из избранного"],
+  [["S"], "Перемешивание"],
+  [["R"], "Режим повтора"],
+  [["F"], "Развернуть / свернуть плеер"],
+  [["Esc"], "Закрыть плеер или меню"],
+  [["Ctrl", "F"], "Поиск по медиатеке"],
+  [["Ctrl", ","], "Настройки"],
+  [["Alt", "←"], "Назад по медиатеке"],
+  [["?"], "Эта подсказка"],
+];
+function initHelp() {
+  const list = $("help-list");
+  if (list && !list.childElementCount) {
+    for (const [keys, desc] of HELP_ROWS) {
+      const row = document.createElement("div");
+      row.className = "help-row";
+      const dt = document.createElement("dt");
+      keys.forEach((k, idx) => {
+        if (idx) dt.append("+");
+        const kbd = document.createElement("kbd");
+        kbd.textContent = k;
+        dt.append(kbd);
+      });
+      const dd = document.createElement("dd");
+      dd.textContent = desc;
+      row.append(dt, dd);
+      list.append(row);
+    }
+  }
+  const dlg = $("help-dialog");
+  if (!dlg) return;
+  $("help-close").onclick = closeHelp;
+  dlg.addEventListener("click", (e) => { if (e.target === dlg) closeHelp(); });
+}
+function helpDialogOpen() {
+  const dlg = $("help-dialog");
+  return !!(dlg && (dlg.open || dlg.hasAttribute("open")));
+}
+function openHelp() {
+  const dlg = $("help-dialog");
+  if (!dlg || helpDialogOpen()) return;
+  closeOverlayPops();
+  if (typeof dlg.showModal === "function") {
+    try { dlg.showModal(); return; } catch { /* fallback ниже */ }
+  }
+  dlg.setAttribute("open", "");
+  const btn = $("help-close");
+  if (btn) btn.focus({ preventScroll: true });
+}
+function closeHelp() {
+  const dlg = $("help-dialog");
+  if (!dlg) return;
+  if (typeof dlg.close === "function" && dlg.open) { dlg.close(); return; }
+  dlg.removeAttribute("open");
+}
+function toggleOverlay() {
+  if ($("overlay").hidden) openOverlay();
+  else setOverlay(false);
+}
+function currentPlayMode() {
+  const q = S.queue;
+  return (q && q.owner) ? queueMode(q) : (S.play_mode || 1);
+}
+function setPlayMode(next) {
+  if (!S.connected) return;
+  control("mode", next);
+  const m = MODES[next];
+  if (m) toast("Режим: " + m[0]);
+}
+function openSettingsView() {
+  if (!S.connected) return;
+  const idx = NAV.findIndex((n) => n[1] === SETTINGS_VIEW);
+  if (idx < 0) return;
+  closeSidebar(false);
+  openNav(idx);
+}
+
 document.addEventListener("keydown", (e) => {
   if (e.defaultPrevented || e.isComposing) return;
   const keyName = e.key || "";
   const key = e.code || (keyName === " " ? "Space" : keyName);
+  const dialogOpen = helpDialogOpen();
+  const helpKey = keyName === "?" || (e.shiftKey && (keyName === "/" || key === "Slash"));
   if (keyName === "Escape" || key === "Escape") {
     if (ctxEl) { e.preventDefault(); closeContextMenu(true); return; }
+    if (dialogOpen) { e.preventDefault(); closeHelp(); return; }
+    if (ovPop) { e.preventDefault(); closeOverlayPops(); return; }
     if ($("sidebar").classList.contains("open")) {
       e.preventDefault(); closeSidebar(true); return;
     }
     if (!$("overlay").hidden) { e.preventDefault(); setOverlay(false); }
     return;
   }
+  if (dialogOpen) {
+    if (helpKey) { e.preventDefault(); closeHelp(); }
+    return;
+  }
   if (keyName === "Tab" && !$("overlay").hidden) { trapOverlayFocus(e); return; }
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
   const t = e.target;
   if (isTypingTarget(t)) return;
+  if (helpKey) {
+    if (ctxEl) return;
+    e.preventDefault();
+    openHelp();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey) {
+    if (e.altKey) return;
+    if (key === "KeyF") {
+      e.preventDefault();
+      const s = $("search");
+      if (s) { s.focus(); s.select(); }
+    } else if (key === "KeyP") {
+      e.preventDefault();
+      if (S.connected) control("toggle");
+    } else if (key === "Comma") {
+      e.preventDefault();
+      openSettingsView();
+    } else if (key === "ArrowRight") {
+      e.preventDefault();
+      if (S.connected) control("next");
+    } else if (key === "ArrowLeft") {
+      e.preventDefault();
+      if (S.connected) control("prev");
+    }
+    return;
+  }
+  if (e.altKey) {
+    if (key === "ArrowLeft" && stack.length > 1) {
+      e.preventDefault();
+      popTo(stack.length - 2);
+    }
+    return;
+  }
   if (ctxEl) return;                        // меню само обрабатывает свои клавиши
   if (key === "Space") {
     if (isButtonTarget(t)) return;          // не мешаем родному клику кнопок/ссылок
@@ -1411,15 +2289,42 @@ document.addEventListener("keydown", (e) => {
              key === "ArrowUp" || key === "ArrowDown") {
     if (isArrowControl(t)) return;
     if (key === "ArrowRight" || key === "ArrowLeft") {
+      if (e.shiftKey) {
+        if (!S.connected) return;
+        e.preventDefault();
+        control(key === "ArrowRight" ? "next" : "prev");
+        return;
+      }
       if (!(S.meta || {}).duration) return;
       e.preventDefault();
       const delta = key === "ArrowRight" ? 10000 : -10000;
       control("seek", Math.max(0, Math.min(+S.meta.duration, (S.progress || 0) + delta)));
     } else {
+      if (!S.connected) return;
       e.preventDefault();
-      const max = (S.device || {}).max_volume || 100;
-      const delta = key === "ArrowUp" ? 2 : -2;
-      control("volume", Math.max(0, Math.min(max, (S.volume || 0) + delta)));
+      stepVolume(key === "ArrowUp" ? 2 : -2);
+    }
+  } else if (!e.shiftKey) {
+    /* латинские клавиши по физическому коду: работают и в русской раскладке */
+    if (key === "KeyF") {
+      if (!S.connected && $("overlay").hidden) return;
+      e.preventDefault(); toggleOverlay();
+    } else if (key === "KeyM" && S.connected) {
+      e.preventDefault(); toggleMute();
+    } else if (key === "KeyL" && S.connected) {
+      e.preventDefault();
+      if (S.uuid) toggleFavouriteUuid(S.uuid);
+    } else if (key === "KeyS" && S.connected) {
+      e.preventDefault();
+      setPlayMode(currentPlayMode() === 4 ? 1 : 4);
+    } else if (key === "KeyR" && S.connected) {
+      e.preventDefault();
+      const cur = currentPlayMode();
+      setPlayMode(cur === 2 ? 3 : cur === 3 ? 1 : 2);
+    } else if (key === "BracketLeft" && S.connected) {
+      e.preventDefault(); control("prev");
+    } else if (key === "BracketRight" && S.connected) {
+      e.preventDefault(); control("next");
     }
   }
 });
@@ -1476,9 +2381,11 @@ function setOverlay(open) {
     ov.hidden = false;
     ov.setAttribute("aria-hidden", "false");
     document.body.classList.add("overlay-open");
+    syncOverlayAnimation();
     const first = $("btn-close");
     if (first) first.focus({ preventScroll: true });
   } else {
+    closeOverlayPops();
     ov.hidden = true;
     ov.setAttribute("aria-hidden", "true");
     document.body.classList.remove("overlay-open");
@@ -2191,7 +3098,11 @@ async function refreshPlayCover() {
   }
 }
 $("ov-cover").onclick = refreshPlayCover;
-$("overlay").addEventListener("click", (e) => { if (e.target === $("overlay")) setOverlay(false); });
+$("overlay").addEventListener("click", (e) => {
+  if (e.target !== $("overlay")) return;
+  if (ovPop) { closeOverlayPops(); return; }
+  setOverlay(false);
+});
 
 /* ---- подключение ---- */
 let connectBusy = false;
@@ -2296,6 +3207,7 @@ function updateScan() {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) stopScan();
   else updateScan();
+  syncOverlayAnimation();
 });
 updateScan();
 
@@ -2380,36 +3292,156 @@ async function runShellCommand(name, okMsg) {
 }
 function renderSettingsView() {
   $("view-title").textContent = "Настройки";
-  $("view-count").textContent = "Поведение окна и журнал ошибок";
+  $("view-count").textContent = "Внешний вид, управление и поведение окна";
   $("grid").replaceChildren();
   $("more").hidden = true;
   $("seg").hidden = true;
+  $("view-actions").replaceChildren();
   const rows = $("rows");
   rows.replaceChildren();
-  const api = settingsApi();
-  if (!api && !shellSettings.available) {
+  rows.classList.add("settings-mode");
+
+  const addGroup = (title) => {
     const li = document.createElement("li");
-    li.className = "settings-note settings-warn";
-    li.textContent = "Настройки оболочки доступны только в настольном приложении HiByPlayer для Windows.";
+    li.className = "settings-group";
+    const h = document.createElement("h2");
+    h.className = "settings-heading";
+    h.textContent = title;
+    const card = document.createElement("div");
+    card.className = "settings-card";
+    li.append(h, card);
     rows.append(li);
-  } else if (!settingsLoaded) {
-    const li = document.createElement("li");
-    li.className = "settings-note";
-    li.textContent = "Загрузка настроек…";
-    rows.append(li);
-  }
-  const available = !!api && shellSettings.available;
-  const disabled = !available || settingsBusy;
-  const addSwitch = (key, title, desc) => {
-    const li = document.createElement("li");
-    li.className = "setting-row";
+    return card;
+  };
+  const addRow = (card, title, desc, control) => {
+    const div = document.createElement("div");
+    div.className = "setting-row";
     const info = document.createElement("div");
     info.className = "setting-info";
     const b = document.createElement("b");
     b.textContent = title;
-    const sp = document.createElement("span");
-    sp.textContent = desc;
-    info.append(b, sp);
+    info.append(b);
+    if (desc) {
+      const sp = document.createElement("span");
+      sp.textContent = desc;
+      info.append(sp);
+    }
+    div.append(info);
+    if (control) {
+      const ctl = document.createElement("div");
+      ctl.className = "setting-control";
+      if (Array.isArray(control)) ctl.append(...control);
+      else ctl.append(control);
+      div.append(ctl);
+    }
+    card.append(div);
+  };
+  const addNote = (card, text, cls) => {
+    const n = document.createElement("div");
+    n.className = "settings-note" + (cls ? " " + cls : "");
+    n.textContent = text;
+    card.append(n);
+  };
+  const segmented = (label, key, options) => {
+    const wrap = document.createElement("div");
+    wrap.className = "seg ctl";
+    wrap.setAttribute("role", "group");
+    wrap.setAttribute("aria-label", label);
+    for (const opt of options) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = opt.name;
+      b.dataset.pref = key;
+      b.dataset.value = opt.id;
+      b.setAttribute("aria-pressed", prefs[key] === opt.id ? "true" : "false");
+      b.onclick = () => setPref(key, opt.id);
+      wrap.append(b);
+    }
+    return wrap;
+  };
+  const optionsGrid = (group, options) => {
+    const wrap = document.createElement("div");
+    wrap.className = "ov-opts";
+    for (const opt of options) wrap.append(overlayOptionButton(group, opt));
+    return wrap;
+  };
+
+  /* ---- Внешний вид ---- */
+  const look = addGroup("Внешний вид");
+  addRow(look, "Тема", "Следовать системной или выбрать вручную.", segmented("Тема", "theme", THEMES));
+  const swatches = document.createElement("div");
+  swatches.className = "swatches";
+  swatches.setAttribute("role", "group");
+  swatches.setAttribute("aria-label", "Акцент");
+  const addSwatch = (id, name, background) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "swatch" + (id === "auto" ? " swatch-auto" : "");
+    b.dataset.pref = "accent";
+    b.dataset.value = id;
+    b.setAttribute("aria-pressed", prefs.accent === id ? "true" : "false");
+    b.setAttribute("aria-label", "Акцент: " + name);
+    b.title = name;
+    if (background) b.style.background = background;
+    b.onclick = () => setPref("accent", id);
+    swatches.append(b);
+  };
+  addSwatch("auto", "Из обложки", null);
+  for (const p of ACCENT_PRESETS) {
+    addSwatch(p.id, p.name, "linear-gradient(135deg, " + p.light + ", " + p.dark + ")");
+  }
+  addRow(look, "Акцент",
+    "«Из обложки» берёт оттенок текущей обложки и откатывается на синий, если цвета не хватает.",
+    swatches);
+  const scaleWrap = document.createElement("div");
+  scaleWrap.style.display = "flex";
+  scaleWrap.style.alignItems = "center";
+  scaleWrap.style.gap = "8px";
+  const scale = document.createElement("input");
+  scale.type = "range";
+  scale.min = "90"; scale.max = "120"; scale.step = "5";
+  scale.value = String(prefs.textScale);
+  scale.id = "pref-scale";
+  scale.dataset.prefRange = "textScale";
+  scale.setAttribute("aria-label", "Масштаб текста");
+  scale.setAttribute("aria-valuetext", prefs.textScale + "%");
+  const scaleOut = document.createElement("span");
+  scaleOut.className = "pref-value";
+  scaleOut.textContent = prefs.textScale + "%";
+  scale.addEventListener("input", () => {
+    const v = +scale.value;
+    setPref("textScale", v);
+    scaleOut.textContent = v + "%";
+    scale.setAttribute("aria-valuetext", v + "%");
+  });
+  scaleWrap.append(scale, scaleOut);
+  addRow(look, "Масштаб текста", "От 90 до 120% — для мелких экранов и чтения с дивана.", scaleWrap);
+  addRow(look, "Раскладка плеера", "Как выглядит развёрнутый плеер (клавиша F).",
+    optionsGrid("layout", OVERLAY_LAYOUTS));
+  addRow(look, "Фон плеера", "Фон развёрнутого плеера; «Эмбиент» следует за обложкой.",
+    optionsGrid("bg", OVERLAY_BGS));
+
+  /* ---- Управление ---- */
+  const ctrl = addGroup("Управление");
+  const helpBtn = document.createElement("button");
+  helpBtn.type = "button";
+  helpBtn.className = "btn ghost";
+  helpBtn.textContent = "Горячие клавиши…";
+  helpBtn.onclick = openHelp;
+  addRow(ctrl, "Горячие клавиши",
+    "Space — пауза, F — плеер, M — звук, L — избранное, ? — полный список.", helpBtn);
+
+  /* ---- Окно и система ---- */
+  const api = settingsApi();
+  const available = !!api && shellSettings.available;
+  const disabled = !available || settingsBusy;
+  const sys = addGroup("Окно и система");
+  if (!api && !shellSettings.available) {
+    addNote(sys, "Настройки окна доступны только в настольном приложении HiByPlayer для Windows.", "settings-warn");
+  } else if (!settingsLoaded) {
+    addNote(sys, "Загрузка настроек…");
+  }
+  const addSwitch = (card, key, title, desc) => {
     const sw = document.createElement("button");
     sw.type = "button";
     sw.className = "switch";
@@ -2419,14 +3451,16 @@ function renderSettingsView() {
     sw.setAttribute("aria-label", title);
     sw.disabled = disabled;
     sw.onclick = () => toggleShellSetting(key, !shellSettings[key]);
-    li.append(info, sw);
-    rows.append(li);
+    addRow(card, title, desc, sw);
   };
-  addSwitch("tray", "Сворачивать в трей",
+  addSwitch(sys, "tray", "Сворачивать в трей",
     "Кнопка закрытия окна скрывает HiByPlayer в системный трей; музыка продолжает играть.");
-  addSwitch("autostart", "Автозапуск",
+  addSwitch(sys, "autostart", "Автозапуск",
     "Запускать HiByPlayer при входе в Windows свёрнутым в трей.");
-  const actions = document.createElement("li");
+
+  /* ---- Журнал ---- */
+  const logs = addGroup("Журнал и диагностика");
+  const actions = document.createElement("div");
   actions.className = "settings-actions";
   const actionBtn = (label, name, okMsg, ghost) => {
     const b = document.createElement("button");
@@ -2442,14 +3476,14 @@ function renderSettingsView() {
     actionBtn("Папка с логом", "open_log_folder", null, true),
     actionBtn("Очистить лог", "clear_log", "Лог очищен", true)
   );
-  rows.append(actions);
-  const note = document.createElement("li");
+  logs.append(actions);
+  const note = document.createElement("div");
   note.className = "settings-note";
   note.append("Лог ошибок: ");
   const code = document.createElement("code");
   code.textContent = shellSettings.log_path || "app.log в папке данных HiByPlayer";
   note.append(code);
-  rows.append(note);
+  logs.append(note);
 }
 
 /* ======================================================= медиатека */
@@ -2910,6 +3944,7 @@ function randomItem(items) {
 function renderView(loading) {
   const v = stack[stack.length - 1];
   if (!v) return;
+  $("rows").classList.toggle("settings-mode", v.view === SETTINGS_VIEW);
   /* хлебные крошки */
   const cr = $("crumbs");
   cr.hidden = v.view === SETTINGS_VIEW;
@@ -3213,6 +4248,9 @@ $("btn-menu").onclick = () => {
 $("backdrop").onclick = () => closeSidebar(false);
 
 /* ======================================================= старт */
+initHelp();
+initOverlayUI();
+applyPrefs();
 buildNav();
 listen();
 </script>
