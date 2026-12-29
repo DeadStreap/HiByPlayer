@@ -15,7 +15,7 @@
 
 ## Global Constraints
 
-- Windows-first; macOS — вторичная совместимость.
+- Windows-first; macOS - вторичная совместимость.
 - Не менять дизайн, протокол и поведение медиатеки.
 - Приложение слушает только `127.0.0.1`.
 - Закрытие окна не останавливает музыку на R1: не отправлять `A_DISCONNECT`.
@@ -28,7 +28,7 @@
 - Офлайн-старт не должен бесконечно показывать «Подключение…» и писать ошибку каждые 5 секунд.
 - Закрытие приложения не должно ставить R1 на паузу.
 - Собранное приложение должно находить `index.html` и писать данные в пользовательскую папку, а не во временную.
-- WebView2 может отсутствовать на старом Windows — нужен понятный текст, а не молчаливый выход.
+- WebView2 может отсутствовать на старом Windows - нужен понятный текст, а не молчаливый выход.
 - Один экземпляр: второй запуск не должен конфликтовать за порт.
 
 ---
@@ -74,7 +74,7 @@ Expected: FAIL (нет `make_server`, `Player.close`, конфига).
 - `Player.connect`: при успехе `_save_config(host=host)`, при неудаче `want_connected=False`
 - `Player.close`: отвязать link, закрыть `link.sock`, не вызывать `link.close()`/`A_DISCONNECT`
 - `Player._worker`: перед циклом одна попытка `_open()`, при неудаче `want_connected=False`
-- `index.html` `errText`: для refused/timeout/unreachable — «Плеер недоступен — включите его и проверьте, что ПК и плеер в одной Wi-Fi сети.»
+- `index.html` `errText`: для refused/timeout/unreachable - «Плеер недоступен - включите его и проверьте, что ПК и плеер в одной Wi-Fi сети.»
 
 - [ ] **Step 4: Прогнать тесты**
 
@@ -106,7 +106,7 @@ git commit -m "feat: add desktop server hooks and offline start behavior"
 
 - [ ] **Step 1: Написать smoke-тест**
 
-`app.py --smoke-test`: поднять мост на свободном порту, GET `/api/state`, GET `/`, проверить `<html`, выйти 0. При ошибке — 1.
+`app.py --smoke-test`: поднять мост на свободном порту, GET `/api/state`, GET `/`, проверить `<html`, выйти 0. При ошибке - 1.
 
 - [ ] **Step 2: Убедиться, что падает**
 
@@ -118,7 +118,7 @@ Expected: FAIL (нет `app.py`).
 - `setup_environment(smoke)`: `HIBY_STATIC`, `HIBY_CONFIG`, `HIBY_COVER_CACHE`, `WEB_BIND=127.0.0.1`, `HIBY_DISCOVERY=0` в smoke.
 - `setup_logging`: `app.log` в `data_dir`, ротация при >1 МБ.
 - `existing_bridge(8080)`: GET `/api/state`, JSON с ключом `connected` → переиспользовать.
-- `start_bridge`: `server.make_server(port, "127.0.0.1")`, при занятом 8080 — порт 0.
+- `start_bridge`: `server.make_server(port, "127.0.0.1")`, при занятом 8080 - порт 0.
 - `run`: окно 1280×820, min 920×600, фон `#f5f5f7`; после закрытия `PLAYER.close()`, `srv.shutdown()`.
 - `show_error`: MessageBoxW на Windows, osascript на macOS.
 - `requirements.txt`: `pywebview>=6,<7`; `requirements-build.txt`: `-r requirements.txt`, `pyinstaller>=6.10`.
@@ -152,11 +152,11 @@ git commit -m "feat: add pywebview desktop shell"
 **Interfaces:**
 - `HiByPlayer.spec` собирает `dist/HiByPlayer.exe` (Windows) и `dist/HiByPlayer.app` (macOS).
 - `datas`: `index.html`, `assets`.
-- hidden imports: `server`, `webview`, платформенные модули; `collect_all("webview")`; на Windows — `collect_all("pythonnet")`.
+- hidden imports: `server`, `webview`, платформенные модули; `collect_all("webview")`; на Windows - `collect_all("pythonnet")`.
 
 - [ ] **Step 1: Сгенерировать иконку**
 
-`assets/icon.svg` — скруглённый квадрат, градиент `#3a8ffe → #8a5cf5`, белая нота. Из него: PNG 1024, ICO 16–256, ICNS.
+`assets/icon.svg` - скруглённый квадрат, градиент `#3a8ffe → #8a5cf5`, белая нота. Из него: PNG 1024, ICO 16–256, ICNS.
 
 - [ ] **Step 2: Написать spec и скрипты сборки**
 

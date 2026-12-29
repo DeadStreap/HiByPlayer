@@ -1669,7 +1669,7 @@ class QueueTests(unittest.TestCase):
 
         with mock.patch.object(server.random, "shuffle",
                                lambda items: items.reverse()):
-            queue.set_shuffle(True)           # новый цикл — снова только хвост
+            queue.set_shuffle(True)           # новый цикл - снова только хвост
         order = [item["uuid"] for item in queue.full()["items"]]
         self.assertEqual(order[:4], ["u1", "u6", "u5", "u4"])
         self.assertEqual(sorted(order[4:]), ["u2", "u3"])
@@ -1812,7 +1812,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(queue.next_item()["uuid"], "u4")
         self.assertEqual(queue.next_item()["uuid"], "u3")
         self.assertEqual(queue.next_item()["uuid"], "u2")
-        # Круг закончился — обычный режим зацикливает текущий порядок.
+        # Круг закончился - обычный режим зацикливает текущий порядок.
         self.assertEqual(queue.next_item()["uuid"], "u1")
         self.assertEqual([it["uuid"] for it in queue.full()["items"]],
                          ["u1", "u6", "u5", "u4", "u3", "u2"])
@@ -1990,7 +1990,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(queue.detached_uuid, "u2")
         self.assertEqual(queue.snapshot()["pos"], 0)
 
-        nxt = queue.next_item()        # шаг вперёд — u3, а не предшественник u1
+        nxt = queue.next_item()        # шаг вперёд - u3, а не предшественник u1
         self.assertEqual(nxt["uuid"], "u3")
         self.assertEqual(queue.pending["from"], "u2")
         self.assertIsNone(queue.pending["from_id"])
@@ -2119,6 +2119,108 @@ class QueueTests(unittest.TestCase):
             player.control("mode", "x")
         self.assertEqual(player.link.calls, [])
 
+    def test_clear_next_keeps_history_current_and_owner(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "T%d" % i}
+                   for i in range(1, 5)], "end")
+        queue.play_index(1)
+        before = queue.snapshot()["version"]
+
+        removed = queue.clear_next()
+
+        self.assertEqual(removed, 2)
+        full = queue.full()
+        self.assertEqual([i["uuid"] for i in full["items"]], ["u1", "u2"])
+        self.assertEqual(full["pos"], 1)
+        self.assertTrue(full["owner"])
+        self.assertGreater(full["version"], before)
+        self.assertEqual(queue.clear_next(), 0)
+
+    def test_clear_next_on_unstarted_queue_removes_everything(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u1"}, {"uuid": "u2"}], "end")
+
+        self.assertEqual(queue.clear_next(), 2)
+        full = queue.full()
+        self.assertEqual(full["items"], [])
+        self.assertEqual(full["pos"], -1)
+        self.assertFalse(full["owner"])
+
+    def test_restore_snapshot_keeps_ids_pos_mode_and_owner(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "T%d" % i}
+                   for i in range(1, 5)], "end")
+        queue.play_index(1)
+        queue.set_mode(2)
+        snap = queue.full()
+        ids = [i["id"] for i in snap["items"]]
+        uuids = [i["uuid"] for i in snap["items"]]
+
+        queue.clear()
+        self.assertTrue(queue.restore(snap))
+
+        full = queue.full()
+        self.assertEqual([i["id"] for i in full["items"]], ids)
+        self.assertEqual([i["uuid"] for i in full["items"]], uuids)
+        self.assertEqual(full["pos"], 1)
+        self.assertEqual(full["mode"], 2)
+        self.assertTrue(full["owner"])
+        queue.add([{"uuid": "u5"}], "end")
+        self.assertGreater(queue.full()["items"][-1]["id"], max(ids))
+
+    def test_restore_rejects_garbage_and_clamps_invalid_entries(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u1"}, {"uuid": "u2"}], "end")
+
+        self.assertFalse(queue.restore(None))
+        self.assertFalse(queue.restore("nope"))
+        self.assertTrue(queue.restore({
+            "items": [{"uuid": "u1"}, "bad", {"name": "no uuid"}],
+            "pos": 99, "mode": 42, "owner": True,
+        }))
+        full = queue.full()
+        self.assertEqual([i["uuid"] for i in full["items"]], ["u1"])
+        self.assertEqual(full["pos"], -1)
+        self.assertEqual(full["mode"], 1)
+        self.assertFalse(full["owner"])
+
+    def test_play_next_action_moves_item_after_current(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i} for i in range(1, 5)], "end")
+        queue.play_index(0)
+        items = queue.full()["items"]
+        u4 = items[3]["id"]
+
+        self.assertTrue(queue.move_next(u4))
+        self.assertEqual([i["uuid"] for i in queue.full()["items"]],
+                         ["u1", "u4", "u2", "u3"])
+        self.assertEqual(queue.snapshot()["pos"], 0)
+        self.assertFalse(queue.move_next(u4))          # уже следующий
+        self.assertFalse(queue.move_next(items[0]["id"]))  # текущий
+
+    def test_play_next_moves_item_from_before_current_block(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i} for i in range(1, 5)], "end")
+        queue.play_index(2)
+        first = queue.full()["items"][0]["id"]
+
+        self.assertTrue(queue.move_next(first))
+
+        full = queue.full()
+        self.assertEqual([i["uuid"] for i in full["items"]],
+                         ["u2", "u3", "u1", "u4"])
+        self.assertEqual(full["items"][full["pos"]]["uuid"], "u3")
+        self.assertEqual(full["items"][full["pos"] + 1]["uuid"], "u1")
+
+    def test_play_next_on_unstarted_queue_moves_to_front(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u1"}, {"uuid": "u2"}, {"uuid": "u3"}], "end")
+        last = queue.full()["items"][2]["id"]
+
+        self.assertTrue(queue.move_next(last))
+        self.assertEqual([i["uuid"] for i in queue.full()["items"]],
+                         ["u3", "u1", "u2"])
+
 
 class QueuePersistenceTests(unittest.TestCase):
     def make_path(self, tmp):
@@ -2151,6 +2253,31 @@ class QueuePersistenceTests(unittest.TestCase):
             self.assertTrue(actual["shuffle"])
             self.assertEqual(restored.next_item()["uuid"],
                              expected["items"][2]["uuid"])
+
+    def test_source_survives_restart_and_clears_when_inactive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_path(tmp)
+            queue = server.Queue(lead_ms=300, path=path)
+            queue.add([{"uuid": "u%d" % i, "name": "Track %d" % i}
+                       for i in range(1, 4)], "end")
+            queue.play_index(0)
+            queue.set_source("home")
+            self.assertEqual(queue.snapshot()["source"], "home")
+            self.assertTrue(queue.flush())
+
+            restored = server.Queue(lead_ms=300, path=path)
+            self.assertTrue(restored.load())
+            self.assertEqual(restored.full()["source"], "home")
+            self.assertEqual(restored.snapshot()["source"], "home")
+
+            self.assertTrue(restored.deactivate())
+            self.assertEqual(restored.snapshot()["source"], "")
+            self.assertEqual(restored.full()["source"], "")
+            self.assertEqual(restored.snapshot()["owner"], False)
+
+            # Снимок Undo тоже возвращает источник очереди.
+            restored.restore(queue.full())
+            self.assertEqual(restored.full()["source"], "home")
 
     def test_partial_shuffle_restore_survives_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2361,13 +2488,13 @@ class QueuePersistenceTests(unittest.TestCase):
             queue.add([{"uuid": "u1", "name": "One"},
                        {"uuid": "u2", "name": "Two"},
                        {"uuid": "u3", "name": "Three"}], "end")
-            queue.play_index(0)            # сохранённый курсор — u1
+            queue.play_index(0)            # сохранённый курсор - u1
             queue.flush()
 
             restored = server.Queue(lead_ms=300, path=path)
             restored.load()
             # Через пару дней на плеере играет другой трек из того же списка:
-            # курсор очереди должен остаться на сохранённом u1, а очередь — отпустить.
+            # курсор очереди должен остаться на сохранённом u1, а очередь - отпустить.
             restored.note_uuid("u3")
 
             self.assertFalse(restored.snapshot()["owner"])
@@ -3027,7 +3154,8 @@ class RandomQueueTests(unittest.TestCase):
 
         class Dummy:
             def _json_body(self):
-                return {"action": "play_shuffled", "items": library}
+                return {"action": "play_shuffled", "items": library,
+                        "source": "home"}
 
             def _send(self, code, payload):
                 sent["code"], sent["payload"] = code, payload
@@ -3050,6 +3178,9 @@ class RandomQueueTests(unittest.TestCase):
         self.assertEqual(queue.full()["mode"], 4)
         self.assertTrue(queue.full()["owner"])
         self.assertEqual(queue.full()["pos"], 0)
+        self.assertEqual(queue.full()["source"], "home")
+        self.assertEqual(queue.snapshot()["source"], "home")
+        self.assertEqual(sent["payload"]["queue"]["source"], "home")
         self.assertEqual([it["uuid"] for it in played], ["u3"])
         fake_player.sync_queue_device.assert_called_once()
         fake_player.publish.assert_called_once()
@@ -3130,6 +3261,31 @@ class CoverStoreTests(unittest.TestCase):
                              fresh)
             self.assertFalse((covers / (album_key + ".miss")).exists())
             self.assertEqual(len(list(covers.glob(album_key + ".*"))), 1)
+
+    def test_revision_grows_on_cover_write_and_snapshot_exposes_it(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            self.assertEqual(store.revision(), 0)
+            key = store.key_of("Rev Album", "Rev Artist")
+            store._write(key, b"\xff\xd8\xff" + b"r" * 300)
+            first = store.revision()
+            self.assertGreater(first, 0)
+            store._write(key, b"")                     # промах не ревизию
+            self.assertEqual(store.revision(), first)
+            store._write(key, b"\xff\xd8\xff" + b"s" * 300)
+            self.assertGreater(store.revision(), first)
+
+            fake = mock.Mock()
+            fake.rev = 7
+            fake.revision.return_value = 7
+            with mock.patch.object(server, "COVERSTORE", fake):
+                snap = server.Player(server.Hub()).snapshot()
+            self.assertEqual(snap["covers_version"], 7)
+            plain = types.SimpleNamespace()            # без ревизии - 0
+            with mock.patch.object(server, "COVERSTORE", plain):
+                snap = server.Player(server.Hub()).snapshot()
+            self.assertEqual(snap["covers_version"], 0)
 
     def test_blank_player_cover_is_not_cached(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -3538,6 +3694,24 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(data["albums"]), 1)
         self.assertEqual(data["albums"][0]["tracks"], 2)
 
+    def test_genres_collected_deduped_and_sorted(self):
+        data = server.build_catalog_index([], None, [
+            "Rock", {"name": "Jazz", "data": 5}, "rock", "  ",
+            {"name": "Электроника", "data": "2"},
+            {"name": "Без счёта", "data": "x"},
+            {"name": "Минус", "data": -4},
+        ])
+        self.assertEqual(data["genres"], [
+            {"name": "Jazz", "key": "jazz", "tracks": 5},
+            {"name": "Rock", "key": "rock"},
+            {"name": "Без счёта", "key": "без счёта"},
+            {"name": "Минус", "key": "минус", "tracks": 0},
+            {"name": "Электроника", "key": "электроника", "tracks": 2},
+        ])
+
+    def test_catalog_genres_empty_by_default(self):
+        self.assertEqual(server.build_catalog_index([])["genres"], [])
+
 
 class CatalogIndexTests(unittest.TestCase):
     class SlowLink:
@@ -3609,6 +3783,54 @@ class CatalogIndexTests(unittest.TestCase):
         self.assertTrue(all(d["ready"] for d in out))
         self.assertEqual(
             sum(1 for c in link.calls if c == server.URI_ALL_SONGS), 1)
+
+    def test_catalog_index_includes_genres_from_player(self):
+        calls = []
+
+        def fetch(link, uri):
+            calls.append(uri)
+            if uri == server.URI_ALL_SONGS:
+                return [{"name": "So What", "artist": "Miles Davis",
+                         "uuid": "u1"}]
+            if uri == server.URI_ALBUMS:
+                return [{"name": "(2020) - Kind of Blue"}]
+            if uri == server.URI_GENRES:
+                return [{"name": "Jazz", "data": 5},
+                        {"name": "Rock", "data": "4"}]
+            return []
+
+        with mock.patch.object(server, "PLAYER", self.fake_player(object())), \
+                mock.patch.object(server, "_fetch_list", side_effect=fetch), \
+                mock.patch.dict(server.CATALOG,
+                                {"host": None, "at": 0.0, "data": None}):
+            data = server.catalog_index()
+        self.assertIn(server.URI_GENRES, calls)
+        self.assertEqual(data["songs"], 1)
+        self.assertEqual(data["genres"], [
+            {"name": "Jazz", "key": "jazz", "tracks": 5},
+            {"name": "Rock", "key": "rock", "tracks": 4},
+        ])
+
+    def test_catalog_index_survives_unavailable_genre_list(self):
+        def fetch(link, uri):
+            if uri == server.URI_GENRES:
+                raise RuntimeError("нет списка жанров")
+            if uri == server.URI_ALL_SONGS:
+                return [{"name": "So What", "artist": "Miles Davis",
+                         "uuid": "u1"}]
+            return []
+
+        with mock.patch.object(server, "PLAYER", self.fake_player(object())), \
+                mock.patch.object(server, "_fetch_list", side_effect=fetch), \
+                mock.patch.object(server, "log") as log_mock, \
+                mock.patch.dict(server.CATALOG,
+                                {"host": None, "at": 0.0, "data": None}):
+            data = server.catalog_index()
+        self.assertTrue(data["ready"])
+        self.assertEqual(data["songs"], 1)
+        self.assertEqual(data["genres"], [])
+        self.assertTrue(any("жанров" in str(c) for c in
+                            log_mock.call_args_list))
 
 
 class FrameReaderTests(unittest.TestCase):
@@ -3943,6 +4165,22 @@ class PlayerStateResetTests(unittest.TestCase):
         self.assertIsNone(player.state["play_error"])
         self.assertEqual(player.state["cover_version"], 3)
         note.assert_called_once_with("u2")
+
+    def test_zero_play_error_signal_clears_error_instead_of_storing(self):
+        player = server.Player(server.Hub())
+        player.state["play_error"] = 2
+        player._on_signal(server.A_PLAY_ERROR, [0])
+        self.assertIsNone(player.state["play_error"])
+
+    def test_positive_play_error_signal_is_stored(self):
+        player = server.Player(server.Hub())
+        player._on_signal(server.A_PLAY_ERROR, [3])
+        self.assertEqual(player.state["play_error"], 3)
+
+    def test_invalid_play_error_signal_is_ignored(self):
+        player = server.Player(server.Hub())
+        player._on_signal(server.A_PLAY_ERROR, ["bad"])
+        self.assertIsNone(player.state["play_error"])
 
     def test_disconnect_clears_playback_state(self):
         class Link:
@@ -4439,6 +4677,44 @@ class HandlerHttpTests(unittest.TestCase):
         self.assertEqual(seen, [server.URI_ALL_SONGS])
         self.assertTrue(queue.shuffle)
         self.assertEqual(queue.snapshot()["count"], 2)
+
+    def test_queue_endpoint_clear_next_restore_and_play_next(self):
+        queue = server.Queue(lead_ms=300)
+        queue.add([{"uuid": "u%d" % i, "name": "T%d" % i}
+                   for i in range(1, 5)], "end")
+        queue.play_index(1)
+        origin = "http://127.0.0.1:%d" % self.port
+        headers = {"Content-Type": "application/json", "Origin": origin}
+        with mock.patch.object(server, "QUEUE", queue):
+            # «Играть следующим» для последнего трека.
+            last_id = queue.full()["items"][-1]["id"]
+            code, body = self.post("/api/queue", json.dumps(
+                {"action": "play_next", "id": last_id}).encode("utf-8"),
+                headers)
+            self.assertEqual(code, 200)
+            self.assertEqual([i["uuid"] for i in body["queue"]["items"]],
+                             ["u1", "u2", "u4", "u3"])
+
+            snap = body["queue"]
+            code, body = self.post("/api/queue", b'{"action":"clear_next"}',
+                                   headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(body["removed"], 2)
+            self.assertEqual([i["uuid"] for i in body["queue"]["items"]],
+                             ["u1", "u2"])
+
+            code, body = self.post("/api/queue", json.dumps(
+                {"action": "restore", "snapshot": snap}).encode("utf-8"),
+                headers)
+            self.assertEqual(code, 200)
+            self.assertEqual([i["uuid"] for i in body["queue"]["items"]],
+                             ["u1", "u2", "u4", "u3"])
+            self.assertEqual(body["queue"]["pos"], 1)
+
+            code, _ = self.post(
+                "/api/queue", b'{"action":"restore","snapshot":"bad"}',
+                headers)
+            self.assertEqual(code, 400)
 
 
 if __name__ == "__main__":

@@ -439,7 +439,7 @@ def setup_logging():
 def _log_exception(exc_type, exc_value, exc_tb):
     if issubclass(exc_type, KeyboardInterrupt):
         return
-    # Обрыв HTTP-соединения клиентом — штатное событие, не засоряем лог.
+    # Обрыв HTTP-соединения клиентом - штатное событие, не засоряем лог.
     if isinstance(exc_value, ConnectionAbortedError):
         return
     try:
@@ -487,7 +487,7 @@ def wait_ready(port, timeout=5.0):
 
 
 def start_bridge(port=DEFAULT_PORT):
-    """Занять port, а если он занят — любой свободный. Возвращает (server, port)."""
+    """Занять port, а если он занят - любой свободный. Возвращает (server, port)."""
     import server
 
     candidates = (port, 0) if port else (0,)
@@ -501,7 +501,7 @@ def start_bridge(port=DEFAULT_PORT):
 
 
 def say(text, stream=None):
-    """У оконного exe stdout/stderr могут быть None — печать не должна падать."""
+    """У оконного exe stdout/stderr могут быть None - печать не должна падать."""
     stream = stream or sys.stdout
     if stream is None:
         return
@@ -1219,7 +1219,7 @@ def open_window(webview, url, debug, minimized=False):
         try:
             window.destroy()
         except Exception:
-            # Окно ещё не показывалось (старт в трей) — закрываем через Win32.
+            # Окно ещё не показывалось (старт в трей) - закрываем через Win32.
             hwnd = None
             getter = getattr(api, "_hwnd", None)
             if callable(getter):
@@ -1311,7 +1311,7 @@ def open_window(webview, url, debug, minimized=False):
 
     def on_closing():
         if request_close():
-            # Свернули в трей — закрытие окна отменяем (False в pywebview).
+            # Свернули в трей - закрытие окна отменяем (False в pywebview).
             return False
         # Сохраняем геометрию только у реально показанного окна; возвращаем
         # None, чтобы не отменять закрытие (False в pywebview его отменяет).
@@ -1365,7 +1365,7 @@ def run(debug=False, minimized=False):
     lock = acquire_instance_lock()
     deadline = time.time() + 10.0
     while lock is None:
-        # Первый экземпляр мог ещё не поднять мост (или упасть) — ждём его
+        # Первый экземпляр мог ещё не поднять мост (или упасть) - ждём его
         # bridge.json и пробуем перехватить блокировку, если он завершился.
         url = running_bridge_url()
         if url:

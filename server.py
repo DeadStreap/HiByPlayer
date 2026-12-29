@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-HiByLink Web Remote — мост «браузер ⇄ HiBy-плеер».
+HiByLink Web Remote - мост «браузер ⇄ HiBy-плеер».
 
 Однофайловый HTTP-сервер (только стандартная библиотека Python 3.8+):
   • клиент протокола HiByLink (TCP :4001, бинарный D-Bus-подобный формат);
@@ -12,7 +12,7 @@ HiByLink Web Remote — мост «браузер ⇄ HiBy-плеер».
   WEB_PORT=8080  WEB_BIND=127.0.0.1  WEB_TOKEN=  HIBY_HOST=192.168.x.x[:порт]
   HIBY_ALLOWED_HOSTS=  HIBY_AUTO_RECONNECT=1  HIBY_DISCOVERY=1  HIBY_VERBOSE=0
 
-Формат протокола восстановлен сообществом; первоисточник фактов —
+Формат протокола восстановлен сообществом; первоисточник фактов -
 исследование geceo/hiby-remote-control (PROTOCOL.md), реализация здесь своя.
 
 API (JSON, если не указано иное):
@@ -34,7 +34,7 @@ API (JSON, если не указано иное):
   GET  /api/favorites[?refresh=1]  uuid треков в «Избранном» плеера
   POST /api/favorite   {"uuid": "...", "value": true|false}
   POST /api/window/activate {"show": true|false}  поднять окно настольного
-                           приложения (без окна — 503)
+                           приложения (без окна - 503)
 """
 import hashlib
 import hmac
@@ -67,7 +67,7 @@ FRAME_MAX_BODY = 0x7D8      # 2008 байт полезной нагрузки в
 LINK_SOCK_TIMEOUT = 30.0    # предел одной блокирующей операции send/recv
 
 MSG_MAGIC = 0xA5A5
-MSG_ENDIAN = 0x6C           # 'l' — little endian, как в D-Bus
+MSG_ENDIAN = 0x6C           # 'l' - little endian, как в D-Bus
 MSG_CALL, MSG_RETURN, MSG_SIGNAL = 1, 2, 4
 
 SVC_SDP = 0xC500
@@ -262,14 +262,36 @@ def _natural_key(value):
             for part in re.split(r"(\d+)", str(value or ""))]
 
 
-def build_catalog_index(songs, album_names=None):
+def build_catalog_index(songs, album_names=None, genre_names=None):
     """Сгруппировать треки по папкам, как в HiByStats: артист = папка,
-    альбом = подпапка. Теги «A, B» не разбивают артиста на фиты."""
+    альбом = подпапка. Теги «A, B» не разбивают артиста на фиты. Жанры
+    приходят отдельным списком плеера (1#0@[04])."""
     devices = {}
     for name in album_names or []:
         key = album_display(name).casefold()
         if key and key not in devices:
             devices[key] = clean_text(name)
+
+    genres, seen_genres = [], set()
+    for raw in genre_names or []:
+        if isinstance(raw, dict):
+            name = raw.get("name")
+            count = raw.get("data")
+        else:
+            name, count = raw, None
+        name = clean_text(name)
+        key = name.casefold()
+        if not key or key in seen_genres:
+            continue
+        seen_genres.add(key)
+        entry = {"name": name, "key": key}
+        try:
+            if count is not None:
+                entry["tracks"] = max(int(count), 0)
+        except (TypeError, ValueError):
+            pass
+        genres.append(entry)
+    genres.sort(key=lambda g: g["name"].casefold())
 
     artists, albums, tracks = {}, {}, []
     for song in songs or []:
@@ -378,7 +400,7 @@ def build_catalog_index(songs, album_names=None):
     out_artists.sort(key=lambda a: a["name"].casefold())
 
     return {"ready": True, "songs": len(tracks), "artists": out_artists,
-            "albums": out_albums, "tracks": tracks}
+            "albums": out_albums, "genres": genres, "tracks": tracks}
 
 
 CATALOG_TTL = 300
@@ -427,7 +449,12 @@ def catalog_index(force=False):
         except Exception as e:                # без имён альбомов каталог тоже годен
             log("список альбомов недоступен:", e)
             album_names = []
-        data = build_catalog_index(songs, album_names)
+        try:
+            genre_items = _fetch_list(link, URI_GENRES)
+        except Exception as e:                # без списка жанров каталог тоже годен
+            log("список жанров недоступен:", e)
+            genre_items = []
+        data = build_catalog_index(songs, album_names, genre_items)
         data["host"] = host
         data["built_at"] = int(now)
         with CATALOG_LOCK:
@@ -437,6 +464,10 @@ def catalog_index(force=False):
 
 def uri_album(name):
     return "2#1@" + "[05]" + name
+
+
+def uri_genre(name):
+    return "2#1@" + "[04]" + name
 
 
 def uri_artist_albums(name):
@@ -641,7 +672,7 @@ class Message:
 
 def frames_for(msg, stream_seq):
     """Разрезает сообщение на кадры: кадр 0 несёт только заголовок сообщения,
-    остальные — куски тела по 2008 байт."""
+    остальные - куски тела по 2008 байт."""
     pieces = [msg.pack_header()]
     pieces += [msg.body[i:i + FRAME_MAX_BODY]
                for i in range(0, len(msg.body), FRAME_MAX_BODY)]
@@ -695,7 +726,7 @@ class FrameReader:
                 return self._pack(msgs)
             _, crc, ver, flen, _idx, seq, remaining = struct.unpack_from("<IHHIIII", self.buf)
             if ver != FRAME_VERSION or flen < FRAME_HDR or flen > 0x800:
-                del self.buf[:4]          # мусор — ищем магию дальше
+                del self.buf[:4]          # мусор - ищем магию дальше
                 continue
             if len(self.buf) < flen:
                 return self._pack(msgs)   # кадр пришёл не целиком
@@ -710,12 +741,12 @@ class FrameReader:
                 while len(self.pending) >= self.MAX_PENDING:
                     old = next(iter(self.pending))
                     self._drop_pending(old)
-                    log("! слишком много незавершённых сообщений — старые отброшены")
+                    log("! слишком много незавершённых сообщений - старые отброшены")
                 parts = self.pending[seq] = []
             if (len(parts) >= self.MAX_PARTS
                     or self._pending_bytes + len(chunk) > self.MAX_PENDING_BYTES):
                 self._drop_pending(seq)
-                log("! сообщение слишком длинное — отброшено")
+                log("! сообщение слишком длинное - отброшено")
                 continue
             parts.append(chunk)
             self._pending_bytes += len(chunk)
@@ -883,7 +914,7 @@ class Link:
                          [("s", dir_uri), ("s", file_path), ("s", track_uuid)], wait=15)
 
     def add_to_playlist(self, source_uri, playlist_uri, uuids):
-        """Добавить треки в плейлист. source_uri — список, в котором они лежат."""
+        """Добавить треки в плейлист. source_uri - список, в котором они лежат."""
         uuids = [str(u) for u in uuids if u]
         if not uuids:
             return [0]
@@ -1018,7 +1049,7 @@ class Discovery:
 # ------------------------------------------------------------- обложки альбомов
 # Плеер на старте отдаёт чёрную заглушку 480×480 (~4 КБ) вместо обложки уже
 # играющего трека. Если её сохранить или показать, обложка останется чёрной
-# до смены песни. Настоящие обложки заметно крупнее (в кеше — от 26 КБ).
+# до смены песни. Настоящие обложки заметно крупнее (в кеше - от 26 КБ).
 BLANK_COVER_SHA1 = "9623f23c0739a4a73a57b26c9b3331945054e8ef"
 MIN_PLAYER_COVER = 8192
 
@@ -1043,7 +1074,7 @@ class CoverStore:
     """Обложки неиграющих альбомов.
 
     HiByLink отдаёт обложку только для играющего трека (сигнал 0x1104), команды
-    «обложка по uuid альбома» в протоколе нет — её нет и у официального
+    «обложка по uuid альбома» в протоколе нет - её нет и у официального
     приложения. Поэтому для остальной медиатеки, по порядку:
       1) дисковый кеш рядом с server.py (переживает перезапуски);
       2) локальная папка с музыкой: cover.jpg / folder.jpg и т.п.
@@ -1070,6 +1101,7 @@ class CoverStore:
         self._dir_lock = threading.Lock()
         self.gap_lock = threading.Lock()
         self._last_http = 0.0
+        self.rev = 0                     # ревизия кеша обложек для инвалидации в браузере
 
     # --- ключи, подсказки и алиасы
     _ARTIST_SPLIT_RE = re.compile(
@@ -1110,7 +1142,7 @@ class CoverStore:
         """Варианты написания артиста: полный и основные участники.
 
         Теги плеера могут содержать «BOOKER, Metox» или «A feat. B», а папка
-        каталога — только основного артиста. Обложка должна находиться по
+        каталога - только основного артиста. Обложка должна находиться по
         обоим ключам, но без подстановки чужого исполнителя.
         """
         artist = clean_text(artist)
@@ -1158,14 +1190,14 @@ class CoverStore:
             artist = hint or self._player_artist(album) or ""
             hint = hint or self._hint(album)
         keys = []
-        if hint:                          # подсказка от плеера — самый точный ключ
+        if hint:                          # подсказка от плеера - самый точный ключ
             for key in self._album_keys(album, hint):
                 if key not in keys:
                     keys.append(key)
         for key in self._album_keys(album, artist):
             if key not in keys:
                 keys.append(key)
-        if not artist:                    # без артиста — только пустой алиас
+        if not artist:                    # без артиста - только пустой алиас
             for key in self._album_keys(album, "", include_empty=True):
                 if key not in keys:
                     keys.append(key)
@@ -1174,7 +1206,7 @@ class CoverStore:
                              lambda: self._resolve_album(album, query_artist))
 
     def _player_artist(self, album):
-        """Артист альбома — от плеера: в списках альбомов протокол артиста не
+        """Артист альбома - от плеера: в списках альбомов протокол артиста не
         передаёт, зато первый трек альбома его содержит. Точный артист резко
         снижает число ложных совпадений во внешних каталогах."""
         try:
@@ -1187,7 +1219,7 @@ class CoverStore:
                     self.learn(album, artist)
                     return artist
         except Exception:
-            pass                          # плеер недоступен — ищем как есть
+            pass                          # плеер недоступен - ищем как есть
         return None
 
     def get_song(self, name, artist=None):
@@ -1254,18 +1286,18 @@ class CoverStore:
         return album, tracks
 
     def save_player_cover(self, data, meta, uuid=""):
-        """Обложка играющего трека от плеера — самый честный источник.
+        """Обложка играющего трека от плеера - самый честный источник.
 
         Кладём её в кеш поверх прежней (в том числе найденной во внешнем
         каталоге), чтобы постепенно вся медиатека получила настоящие обложки.
-        Ключи — альбом и отдельно трек, включая алиасы артиста и пустой
+        Ключи - альбом и отдельно трек, включая алиасы артиста и пустой
         артист (чтобы находить обложку из каталога/после перезапуска).
         Дополнительно пишем альбом из пути файла и общую обложку loose-группы
         артиста, чтобы карточка/строки обновлялись при игре любого её трека.
         """
         if not COVERS_ON or not data or len(data) < 64:
             return
-        if is_blank_cover(data):          # чёрная заглушка — не обложка
+        if is_blank_cover(data):          # чёрная заглушка - не обложка
             return
         if not isinstance(meta, dict):
             return
@@ -1307,7 +1339,7 @@ class CoverStore:
             cat_artist = clean_text(cat_album.get("artist"))
             if not loose:
                 # Название альбома в каталоге/списке устройства может
-                # отличаться от тега (год в папке, имя устройства) — пишем
+                # отличаться от тега (год в папке, имя устройства) - пишем
                 # все варианты, чтобы карточка и страница альбома обновились.
                 for label in (cat_album.get("folder"), cat_album.get("name"),
                               cat_album.get("device")):
@@ -1406,7 +1438,7 @@ class CoverStore:
                 continue
             data = self._read(disk)
             if not data:
-                # пустой/чёрный файл — ищем заново и перезапишем настоящей
+                # пустой/чёрный файл - ищем заново и перезапишем настоящей
                 continue
             with self.lock:
                 hit = self._mem_hit_locked(keys)
@@ -1429,7 +1461,7 @@ class CoverStore:
             if owner:
                 ev = self.inflight[primary] = threading.Event()
         if not owner:
-            ev.wait(20)                   # наш запрос уже выполняется — ждём
+            ev.wait(20)                   # наш запрос уже выполняется - ждём
             with self.lock:
                 return self._mem_hit_locked(keys)
         try:
@@ -1518,6 +1550,14 @@ class CoverStore:
                         tmp.unlink(missing_ok=True)
                     except OSError:
                         pass
+            if data:
+                with self.lock:
+                    self.rev += 1
+
+    def revision(self):
+        """Номер ревизии кеша обложек: растёт при каждом обновлении картинки."""
+        with self.lock:
+            return self.rev
 
     # --- источники
     def _resolve_album(self, album, artist):
@@ -1727,7 +1767,7 @@ def _last_text(vals):
 
 def dev_value(key, vals):
     """Значение из ответа DeviceInformation: строки идут как [0, str],
-    max_volume на R1 — просто [100]."""
+    max_volume на R1 - просто [100]."""
     if not vals or not isinstance(vals[0], int) or vals[0] < 0:
         return _MISSING
     if key == "max_volume":
@@ -1740,7 +1780,7 @@ def dev_value(key, vals):
 
 
 def meta_from_value(v):
-    """Метаданные приходят как [row], [[row]] или готовая строка полей —
+    """Метаданные приходят как [row], [[row]] или готовая строка полей -
     в зависимости от прошивки и от того, сигнал это или ответ на запрос."""
     if isinstance(v, dict):
         return v
@@ -1787,7 +1827,7 @@ class Queue:
     трека отправляет плееру обычный play_uuid на следующий. Поэтому очередь
     работает с любыми источниками и не оставляет следов на устройстве.
 
-    Пока очередь активна, она — единственный источник переходов и режимов.
+    Пока очередь активна, она - единственный источник переходов и режимов.
     R1 на это время принудительно держится в режиме «подряд» (1), а прежний
     режим плеера запоминается и возвращается при выходе из очереди.
     """
@@ -1795,18 +1835,19 @@ class Queue:
     MODES = (1, 2, 3, 4)
     PENDING_TIMEOUT = 8.0
     CONFIRM_TIMEOUT = 12.0       # сколько ждём подтверждения трека после рестарта
-    PROGRESS_MAX_AGE = 3.0       # данные прогресса старше этого — не считаем остаток
+    PROGRESS_MAX_AGE = 3.0       # данные прогресса старше этого - не считаем остаток
 
     def __init__(self, lead_ms=QUEUE_LEAD_MS, path=None):
         self.lock = threading.RLock()
         self._flush_lock = threading.Lock()
         self.items = []
-        self.pos = -1                # индекс текущего трека очереди, -1 — ещё не начинали
+        self.pos = -1                # индекс текущего трека очереди, -1 - ещё не начинали
         self.owner = False           # очередь управляет переходами
         self.mode = 1                # 1 подряд (по кругу), 2 повтор всех, 3 повтор трека, 4 вперемешку
+        self.source = ""             # откуда запущена очередь ("home" - с «Главной»)
         self.seq = 0
         self.version = 0             # меняется при любом изменении списка/курсора
-        self.pending = None          # {"id","uuid","until","from","from_id"} — ждём, пока плеер переключится
+        self.pending = None          # {"id","uuid","until","from","from_id"} - ждём, пока плеер переключится
         self.detached_uuid = None    # uuid удалённого текущего трека, который ещё доигрывает
         self.played_at = 0.0         # когда очередь сама включала трек
         self.lead_ms = lead_ms
@@ -1819,6 +1860,16 @@ class Queue:
         self._refresh_at = 0.0       # троттлинг фонового запроса статуса из tick
         self.device_locked = False   # R1 удерживается в режиме «подряд»
         self.device_mode = 1         # режим R1, который нужно вернуть при выходе
+
+    def set_source(self, value):
+        """Запомнить, откуда запущена очередь (например, «home»)."""
+        source = value.strip()[:32] if isinstance(value, str) else ""
+        with self.lock:
+            if self.source == source:
+                return False
+            self.source = source
+            self.dirty = True
+            return True
 
     @property
     def shuffle(self):
@@ -1851,6 +1902,7 @@ class Queue:
                     "pos": self.pos,
                     "owner": self.owner,
                     "mode": self.mode,
+                    "source": self.source,
                     "shuffle": self.mode == 4,
                     "device_locked": self.device_locked,
                     "device_mode": self.device_mode,
@@ -1911,6 +1963,8 @@ class Queue:
         if mode not in self.MODES:
             mode = 1
         owner = bool(raw.get("owner")) and bool(items) and pos >= 0
+        source = raw.get("source")
+        source = source.strip()[:32] if isinstance(source, str) else ""
         if "device_locked" in raw:
             device_locked = bool(raw.get("device_locked"))
         else:
@@ -1928,6 +1982,7 @@ class Queue:
             self.pos = pos
             self.owner = owner
             self.mode = mode
+            self.source = source if owner else ""
             self.seq = max(self.seq, seq)
             self.version = max(_int_or_zero(raw.get("version")), 1) if items else 0
             self.dirty = False
@@ -1951,6 +2006,7 @@ class Queue:
             return {"pos": self.pos, "owner": self.owner,
                     "count": len(self.items), "version": self.version,
                     "mode": self.mode, "shuffle": self.mode == 4,
+                    "source": self.source if self.owner else "",
                     "awaiting_confirm": self.awaiting_confirm}
 
     def full(self):
@@ -1960,13 +2016,14 @@ class Queue:
                     "pos": self.pos, "owner": self.owner,
                     "count": len(self.items), "version": self.version,
                     "mode": self.mode, "shuffle": self.mode == 4,
+                    "source": self.source if self.owner else "",
                     "awaiting_confirm": self.awaiting_confirm}
 
     def _normalise(self, item):
         if not isinstance(item, dict):
             return None
         uuid = str(item.get("uuid") or item.get("track") or "").strip()
-        if not uuid:                  # у CUE-трека uuid — это id внутри файла
+        if not uuid:                  # у CUE-трека uuid - это id внутри файла
             return None
         self.seq += 1
         entry = {
@@ -2121,12 +2178,90 @@ class Queue:
                 if not self.items:
                     self.pos = -1
                     self.owner = False
+                    self.source = ""
                     self.pending = None
                     self.detached_uuid = None
                     self.played_at = 0.0
                 self._touch()
                 return True
             return False
+
+    def clear_next(self):
+        """Убрать всё, что идёт после текущего трека (история и текущий остаются)."""
+        with self.lock:
+            if not self.items:
+                return 0
+            start = self.pos + 1 if 0 <= self.pos < len(self.items) else 0
+            removed = len(self.items) - start
+            if removed <= 0:
+                return 0
+            kept = self.items[:start]
+            kept_ids = {item["id"] for item in kept}
+            self.items = kept
+            if self.pending and self.pending.get("id") not in kept_ids:
+                self.pending = None
+            if not self.items:
+                self.pos = -1
+                self.owner = False
+                self.source = ""
+                self.pending = None
+                self.detached_uuid = None
+                self.played_at = 0.0
+            self._touch()
+            return removed
+
+    def restore(self, snapshot):
+        """Вернуть очередь из снимка (Undo): сохраняет id, курсор, режим и owner."""
+        if not isinstance(snapshot, dict):
+            return False
+        items, seen = [], set()
+        for entry in snapshot.get("items") or []:
+            if not isinstance(entry, dict):
+                continue
+            item = self._normalise(entry)
+            if not item:
+                continue
+            item_id = _int_or_zero(entry.get("id"))
+            if item_id > 0 and item_id not in seen:
+                item["id"] = item_id
+                seen.add(item_id)
+            elif item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            items.append(item)
+        try:
+            pos = int(snapshot.get("pos", -1))
+        except (TypeError, ValueError):
+            pos = -1
+        if items and not (-1 <= pos < len(items)):
+            pos = -1
+        if not items:
+            pos = -1
+        try:
+            mode = int(snapshot.get("mode"))
+        except (TypeError, ValueError):
+            mode = 1
+        if mode not in self.MODES:
+            mode = 1
+        owner = bool(snapshot.get("owner")) and bool(items) and pos >= 0
+        source = snapshot.get("source")
+        source = source.strip()[:32] if isinstance(source, str) else ""
+        with self.lock:
+            self.items = items
+            self.pos = pos
+            self.owner = owner
+            self.mode = mode
+            self.source = source if owner else ""
+            self.seq = max([self.seq] + [item["id"] for item in items])
+            self.pending = None
+            self.detached_uuid = None
+            self.played_at = 0.0
+            self.awaiting_confirm = False
+            self.awaiting_since = 0.0
+            self._last_play_state = None
+            self._resume_at = 0.0
+            self._touch()
+        return True
 
     def move(self, item_id, to):
         try:
@@ -2150,11 +2285,38 @@ class Queue:
             self._touch()
             return True
 
+    def move_next(self, item_id):
+        """Поставить элемент сразу после текущего («Играть следующим»)."""
+        try:
+            item_id = int(item_id)
+        except (TypeError, ValueError):
+            return False
+        with self.lock:
+            index = next((i for i, item in enumerate(self.items)
+                          if item["id"] == item_id), None)
+            if index is None or not self.items:
+                return False
+            current = (self.items[self.pos]["id"]
+                       if 0 <= self.pos < len(self.items) else None)
+            if current is None:
+                if index == 0:
+                    return False
+                target = 0
+            else:
+                if index == self.pos or index == self.pos + 1:
+                    return False
+                # после извлечения элемента курсор сдвинется на 1, если
+                # элемент стоял выше него; вставка идёт сразу за курсором
+                target = self.pos if index < self.pos else self.pos + 1
+            self.move(item_id, target)
+            return True
+
     def clear(self):
         with self.lock:
             self.items = []
             self.pos = -1
             self.owner = False
+            self.source = ""
             self.mode = 1
             self.pending = None
             self.detached_uuid = None
@@ -2166,7 +2328,7 @@ class Queue:
             self._touch()
 
     def deactivate(self):
-        """Пользователь запустил что-то своё — очередь больше не перехватывает."""
+        """Пользователь запустил что-то своё - очередь больше не перехватывает."""
         with self.lock:
             if not self.owner:
                 if self.awaiting_confirm:
@@ -2175,6 +2337,7 @@ class Queue:
                     self._touch()
                 return False
             self.owner = False
+            self.source = ""
             self.pending = None
             self.detached_uuid = None
             self.played_at = 0.0
@@ -2243,7 +2406,7 @@ class Queue:
 
         Включение перемешивает только предстоящие треки; уже сыгранные и
         текущий остаются на месте. Выключение просто продолжает играть в
-        текущем порядке списка — никакого возврата к «исходному» порядку нет.
+        текущем порядке списка - никакого возврата к «исходному» порядку нет.
         """
         on = bool(on)
         with self.lock:
@@ -2281,6 +2444,7 @@ class Queue:
                       if item["uuid"] == uuid), None)
         if index is None:
             self.owner = False
+            self.source = ""
             self.pending = None
             self.played_at = 0.0
             self._touch()
@@ -2297,7 +2461,7 @@ class Queue:
 
         Свой переход очереди просто снимает ожидание. Если же трек сменил
         сам плеер (кнопкой), очередь подстраивает курсор, а на чужой трек
-        реагирует отключением — чтобы не переигрывать уже сыгранное.
+        реагирует отключением - чтобы не переигрывать уже сыгранное.
         После загрузки подтверждаем только точный сохранённый трек: чужой
         или другой трек на плеере не должен переставлять курсор очереди.
         """
@@ -2314,6 +2478,7 @@ class Queue:
                     return
                 if self.owner:
                     self.owner = False
+                    self.source = ""
                     self.pending = None
                     self.detached_uuid = None
                     self.played_at = 0.0
@@ -2352,7 +2517,7 @@ class Queue:
                 pending and pending.get("uuid") == item.get("uuid")
                 and not pending.get("from"))
         if need_origin:
-            # Очередь не знала прошлый трек (была выключена) — берём его из
+            # Очередь не знала прошлый трек (была выключена) - берём его из
             # снимка плеера (вне lock очереди), чтобы запоздавший сигнал не
             # погасил pending.
             snap = getattr(player, "snapshot", None)
@@ -2372,6 +2537,7 @@ class Queue:
                 self.played_at = time.time()
             else:
                 self.owner = False
+                self.source = ""
                 self.pending = None
                 self.detached_uuid = None
                 self.played_at = 0.0
@@ -2392,10 +2558,12 @@ class Queue:
                 if index is not None:
                     self.pos = index
                 self.owner = False
+                self.source = ""
                 self.played_at = 0.0
                 self._touch()
             else:
                 self.owner = False
+                self.source = ""
                 self.played_at = 0.0
                 self._touch()
             return True
@@ -2455,6 +2623,7 @@ class Queue:
                 with self.lock:
                     if self.awaiting_confirm:
                         self.owner = False
+                        self.source = ""
                         self.pending = None
                         self.detached_uuid = None
                         self.played_at = 0.0
@@ -2582,7 +2751,7 @@ class Player:
         """Сохранить в кеш только актуальную подтверждённую обложку.
 
         cover_save_lock задаёт порядок записей: медленная запись старой
-        обложки не завершится после записи новой (обложка альбома — от
+        обложки не завершится после записи новой (обложка альбома - от
         последней полученной)."""
         with self.cover_save_lock:
             with self.lock:
@@ -2625,6 +2794,11 @@ class Player:
             s = dict(self.state)
         s["host"] = self.host
         s["queue"] = QUEUE.snapshot()
+        store = globals().get("COVERSTORE")
+        rev = 0
+        if store is not None and isinstance(getattr(store, "rev", None), int):
+            rev = store.revision()
+        s["covers_version"] = rev
         return s
 
     def publish(self):
@@ -2634,7 +2808,7 @@ class Player:
         """Обложка только текущего трека.
 
         Плеер присылает новую картинку с задержкой, а старая ещё лежит в
-        памяти. Отдавать её как обложку нового трека нельзя — иначе клиент
+        памяти. Отдавать её как обложку нового трека нельзя - иначе клиент
         показывает картинку прошлой песни.
         """
         with self.lock:
@@ -2657,7 +2831,7 @@ class Player:
     def _reset_playback(self):
         """Сбросить состояние текущего трека (при смене/отключении).
 
-        Вызывается под self.lock или снаружи — lock реентерабельный.
+        Вызывается под self.lock или снаружи - lock реентерабельный.
         """
         with self.lock:
             self.cover = None
@@ -2815,7 +2989,7 @@ class Player:
         self.request_status(link, cover=True)
 
     def _read_uuid_meta(self, link):
-        """Перечитать uuid и теги — для проверки, что обложка от того же трека."""
+        """Перечитать uuid и теги - для проверки, что обложка от того же трека."""
         try:
             vals, _ = link.call(A_PLAY_UUID, wait=2.0, with_sig=True)
         except TimeoutError:
@@ -2847,7 +3021,7 @@ class Player:
                 log("статус", key, "не получен:", e)
                 continue
             except (ConnectionError, OSError):
-                break                   # соединение закрыли — молча выходим
+                break                   # соединение закрыли - молча выходим
             if key in ("play_state", "play_mode"):
                 v = _last_int(vals)
                 valid = (1, 2, 3) if key == "play_state" else (1, 2, 3, 4)
@@ -2857,7 +3031,7 @@ class Player:
                 v = _last_int(vals)
                 if v is _MISSING or v < 0:
                     continue
-                # [0] — это ack от старых прошивок/mock; не затираем сигнал
+                # [0] - это ack от старых прошивок/mock; не затираем сигнал
                 if v == 0 and self.state.get(key) is not None:
                     continue
                 changes[key] = v
@@ -2895,7 +3069,7 @@ class Player:
                         and meta_identity(post_meta) == meta_identity(base_meta)):
                     changes["_cover"] = bytes(data)
                     break
-                # трек/теги сменились — обновляем их и пробуем ещё раз
+                # трек/теги сменились - обновляем их и пробуем ещё раз
                 if post_uuid is not _MISSING:
                     changes["uuid"] = post_uuid
                 if post_meta is not _MISSING:
@@ -2955,7 +3129,7 @@ class Player:
             if uuid_changed:
                 self._uuid_epoch += 1
                 if "meta" not in changes:
-                    # Нет тегов нового трека в этом же ответе — не оставляем
+                    # Нет тегов нового трека в этом же ответе - не оставляем
                     # старые название/исполнителя/длительность.
                     changes["meta"] = None
                 changes.setdefault("progress", 0)
@@ -2984,7 +3158,7 @@ class Player:
             COVERSTORE.learn_song(applied_meta.get("title"),
                                   applied_meta.get("artist"))
         if need_save:
-            # Пришла обложка или обновились теги — сохраняем последнюю
+            # Пришла обложка или обновились теги - сохраняем последнюю
             # обложку в фоне, не задерживая ответ и поток приёма.
             self._queue_cover_save()
         if uuid_in is not None and (uuid_in != old_uuid
@@ -3073,7 +3247,7 @@ class Player:
             COVERSTORE.learn(meta.get("album"), meta.get("artist"))
             COVERSTORE.learn_song(meta.get("title"), meta.get("artist"))
             if has_cover:
-                # Обложка могла прийти раньше тегов — сохраняем её под ними.
+                # Обложка могла прийти раньше тегов - сохраняем её под ними.
                 self._queue_cover_save()
             if need_cover:
                 self._request_cover_async()
@@ -3094,16 +3268,23 @@ class Player:
                 if ok:
                     # Сначала кеш (и обложка альбома), потом версия для клиента:
                     # иначе UI перезапросит старую картинку раньше записи.
-                    # Запись в кеш — фоном, чтобы не тормозить поток приёма.
+                    # Запись в кеш - фоном, чтобы не тормозить поток приёма.
                     self._queue_cover_save()
                     self.hub.publish(self.snapshot())
                 else:
-                    # Обложка пришла раньше тегов/сменился трек — не привязываем
+                    # Обложка пришла раньше тегов/сменился трек - не привязываем
                     # её к неподтверждённым метаданным, а перечитываем статус.
                     if uuid:
                         self._request_cover_async()
         elif action == A_PLAY_ERROR:
-            self._update(play_error=v)
+            # 0/пустое значение плеер шлёт как «ошибки нет» при смене трека:
+            # не превращаем его в ошибку воспроизведения в интерфейсе.
+            code = v if (isinstance(v, int) and not isinstance(v, bool)
+                         and v > 0) else None
+            with self.lock:
+                changed = self.state.get("play_error") != code
+            if changed:
+                self._update(play_error=code)
         elif action == A_RESET_DATA:
             self._request_async(cover=True)
         elif self.verbose:
@@ -3322,7 +3503,7 @@ class Player:
                 raise ValueError("неверная громкость %r" % (value,))
             max_volume = _int_or_zero(
                 (self.state.get("device") or {}).get("max_volume")) or 100
-            max_volume = min(max_volume, 255)      # тип y на проводе — uint8
+            max_volume = min(max_volume, 255)      # тип y на проводе - uint8
             if not (0 <= volume <= max_volume):
                 raise ValueError("громкость вне диапазона 0..%d" % max_volume)
             r = link.call(A_SET_VOLUME, [("y", volume)])
@@ -3339,7 +3520,7 @@ class Player:
                 (self.state.get("meta") or {}).get("duration"))
             if duration and pos > duration:
                 pos = duration
-            pos = min(pos, 0xFFFFFFFF)             # тип u на проводе — uint32
+            pos = min(pos, 0xFFFFFFFF)             # тип u на проводе - uint32
             r = link.call(A_SET_PROGRESS, [("u", pos)])
             if r[0] >= 0:
                 self._update(progress=pos, progress_at=time.time())
@@ -3521,7 +3702,7 @@ EXTRA_HOST_NAMES = frozenset(
     name.strip().lower().rstrip(".")
     for name in os.environ.get("HIBY_ALLOWED_HOSTS", "").split(",")
     if name.strip())
-MAX_BODY = 1 << 20             # 1 МБ — больше JSON-запросам моста не нужно
+MAX_BODY = 1 << 20             # 1 МБ - больше JSON-запросам моста не нужно
 HTTP_IDLE_TIMEOUT = 10.0       # чтение запроса и keep-alive (slowloris)
 HTTP_BODY_TIMEOUT = 10.0       # чтение тела запроса целиком
 BODY_DRAIN_TIMEOUT = 0.5       # чтение тела перед ранним ответом об ошибке
@@ -3530,7 +3711,7 @@ SSE_KEEPALIVE = 15.0
 HTTP_MAX_THREADS = 96
 
 # Колбэк настольной оболочки: показать окно из трея. Остаётся None у
-# standalone-сервера (python server.py) — тогда второй экземпляр откроет окно сам.
+# standalone-сервера (python server.py) - тогда второй экземпляр откроет окно сам.
 WINDOW_ACTIVATOR = None
 
 
@@ -4027,13 +4208,14 @@ class Handler(BaseHTTPRequestHandler):
         b = self._json_body()
         action = str(b.get("action") or "add")
         added = 0
+        removed = 0
         if action == "add":
             added = QUEUE.add(b.get("items") or [], str(b.get("position") or "end"))
         elif action == "add_list":
             added = QUEUE.add(queue_items_from_uri(b.get("uri")),
                               str(b.get("position") or "end"))
         elif action == "add_random":
-            # Кнопка «+ Случайные песни» не передаёт uri — берём всю медиатеку.
+            # Кнопка «+ Случайные песни» не передаёт uri - берём всю медиатеку.
             # Перемешиваем добавленный список и включаем режим очереди
             # «Вперемешку»; R1 при этом остаётся в режиме «подряд».
             added = QUEUE.add(queue_items_from_uri(b.get("uri") or URI_ALL_SONGS),
@@ -4059,6 +4241,7 @@ class Handler(BaseHTTPRequestHandler):
             item = QUEUE.play_index(0, from_uuid=origin)
             if not (item and PLAYER.play_item(item)):
                 raise ValueError("плеер не начал воспроизведение")
+            QUEUE.set_source(b.get("source"))
         elif action == "play":
             try:
                 index = int(b.get("index") if b.get("index") is not None else 0)
@@ -4074,6 +4257,13 @@ class Handler(BaseHTTPRequestHandler):
             QUEUE.remove(b.get("id"))
         elif action == "move":
             QUEUE.move(b.get("id"), b.get("to"))
+        elif action == "play_next":
+            QUEUE.move_next(b.get("id"))
+        elif action == "clear_next":
+            removed = QUEUE.clear_next()
+        elif action == "restore":
+            if not QUEUE.restore(b.get("snapshot")):
+                raise ValueError("неверный снимок очереди")
         elif action == "clear":
             QUEUE.clear()
         elif action == "deactivate":
@@ -4082,7 +4272,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("неизвестное действие очереди %r" % action)
         PLAYER.sync_queue_device()
         PLAYER.publish()
-        self._send(200, {"ok": True, "added": added, "queue": QUEUE.full()})
+        self._send(200, {"ok": True, "added": added, "removed": removed,
+                         "queue": QUEUE.full()})
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):

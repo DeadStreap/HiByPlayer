@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Фиктивный HiByLink-плеер — для проверки веб-пульта без реального устройства.
+Фиктивный HiByLink-плеер - для проверки веб-пульта без реального устройства.
 
 python mock_player.py            # слушает 127.0.0.1:44001 (MOCK_PORT, MOCK_BIND)
 python mock_player.py 45001
@@ -106,6 +106,16 @@ def artist_entries():
     return out
 
 
+def genre_entries():
+    seen, out = [], []
+    for s in LIBRARY:
+        g = s["genre"]
+        if g and g not in seen:
+            seen.append(g)
+            out.append(g)
+    return out
+
+
 def resolve(uri):
     """uri → ("songs"|"lists", rows) либо None."""
     if len(uri) < 8:
@@ -127,7 +137,9 @@ def resolve(uri):
     if cat == "03" and kind == 1:                                   # все песни артиста
         return "songs", songs_rows([s for s in LIBRARY if s["artist"] == name])
     if cat == "04" and kind == 0:                                   # все жанры
-        return "lists", lists_rows(artist_entries()[:3], lambda n, u: 2)
+        return "lists", lists_rows(
+            genre_entries(),
+            lambda n, u: sum(1 for s in LIBRARY if s["genre"].lower() == n.lower()))
     if cat == "04" and kind == 1:                                   # песни жанра
         return "songs", songs_rows([s for s in LIBRARY if s["genre"].lower() == name.lower()])
     if cat == "02" and kind == 0:                                   # плейлисты
@@ -167,6 +179,10 @@ def resolve(uri):
         if sub == "03":
             return "lists", lists_rows([a for a in artist_entries() if q in a.lower()],
                                        lambda n, u: 4)
+        if sub == "04":
+            return "lists", lists_rows([g for g in genre_entries() if q in g.lower()],
+                                       lambda n, u: sum(1 for s in LIBRARY
+                                                        if s["genre"].lower() == n.lower()))
     return None
 
 
