@@ -111,6 +111,239 @@ class BridgeInfoTests(unittest.TestCase):
                     self.assertEqual(data["token"], "s3cret")
 
 
+class BridgeTokenTests(unittest.TestCase):
+    class _Resp:
+        def __init__(self, body=b'{"connected": false}'):
+            self.body = body
+
+        def read(self):
+            return self.body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    @staticmethod
+    def _header_token(req):
+        return {k.lower(): v for k, v in req.header_items()}.get(
+            "x-hiby-token", "")
+
+    @staticmethod
+    def _http_error(code=401):
+        def fail(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url, code, "err", None, None)
+        return fail
+
+    def test_probe_uses_known_tokens_and_distinguishes_401_and_down(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(app, "data_dir", return_value=Path(tmp)), \
+                mock.patch.dict(os.environ, {"WEB_TOKEN": " env-token "},
+                                clear=False):
+            path = Path(tmp) / "bridge.json"
+            path.write_text(json.dumps({"port": 8234,
+                                        "token": "file-token"}),
+                            encoding="utf-8")
+            seen = []
+
+            def urlopen(req, timeout=None):
+                token = self._header_token(req)
+                seen.append(token)
+                if token == "file-token":
+                    return self._Resp(b'{"connected": true}')
+                return self._Resp(b"not json")
+
+            with mock.patch.object(app.urllib.request, "urlopen",
+                                   side_effect=urlopen):
+                self.assertEqual(app._bridge_tokens(8234),
+                                 ["file-token", "env-token"])
+                self.assertEqual(app._bridge_tokens(9999), ["env-token"])
+                self.assertEqual(app.bridge_probe(8234), "connected")
+                self.assertEqual(seen, ["file-token"])
+                self.assertTrue(app.bridge_alive(8234))
+                self.assertEqual(seen, ["file-token", "file-token"])
+
+            with mock.patch.object(app.urllib.request, "urlopen",
+                                   side_effect=self._http_error(401)) as u:
+                self.assertEqual(app.bridge_probe(8234), "unauthorized")
+                self.assertEqual(u.call_count, 2)   # оба известных токена
+                self.assertFalse(app.bridge_alive(8234))
+                self.assertEqual(u.call_count, 4)
+
+            def env_works(req, timeout=None):
+                token = self._header_token(req)
+                if token == "env-token":
+                    return self._Resp(b'{"connected": false}')
+                raise urllib.error.HTTPError(
+                    req.full_url, 401, "unauth", None, None)
+
+            with mock.patch.object(app.urllib.request, "urlopen",
+                                   side_effect=env_works):
+                self.assertEqual(app._probe_bridge(8234),
+                                 ("connected", "env-token"))
+                self.assertEqual(app.bridge_probe(8234), "connected")
+
+            with mock.patch.object(app.urllib.request, "urlopen",
+                                   side_effect=OSError("refused")):
+                self.assertEqual(app.bridge_probe(8234), "unavailable")
+                self.assertFalse(app.bridge_alive(8234))
+            with mock.patch.object(app.urllib.request, "urlopen",
+                                   side_effect=self._http_error(500)):
+                self.assertEqual(app.bridge_probe(8234), "unavailable")
+            with mock.patch.object(app.urllib.request, "urlopen",
+                                   return_value=self._Resp(b"not json")):
+                self.assertEqual(app.bridge_probe(8234), "unavailable")
+
+    def test_wait_ready_waits_for_connected_not_unauthorized(self):
+        with mock.patch.object(app, "bridge_probe",
+                               side_effect=["unauthorized", "unavailable",
+                                            "connected"]) as probe, \
+                mock.patch.object(app.time, "sleep") as sleep:
+            self.assertTrue(app.wait_ready(8234, timeout=5.0))
+        self.assertEqual(probe.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+        with mock.patch.object(app, "bridge_probe",
+                               return_value="unauthorized") as probe, \
+                mock.patch.object(app.time, "time",
+                                  side_effect=[0.0, 0.0, 0.05, 0.2]), \
+                mock.patch.object(app.time, "sleep"):
+            self.assertFalse(app.wait_ready(8234, timeout=0.1))
+        self.assertEqual(probe.call_count, 2)
+
+    def test_running_bridge_url_and_window_url_require_verified_token(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(app, "data_dir", return_value=Path(tmp)), \
+                mock.patch.dict(os.environ, {"WEB_TOKEN": "good"},
+                                clear=False):
+            (Path(tmp) / "bridge.json").write_text(
+                json.dumps({"port": 8234, "token": "stale"}),
+                encoding="utf-8")
+            with mock.patch.object(app, "bridge_probe",
+                                   return_value="unauthorized"):
+                self.assertIsNone(app.running_bridge_url())
+            with mock.patch.object(app, "bridge_alive",
+                                   return_value=True) as alive:
+                self.assertEqual(app.running_bridge_url(),
+                                 "http://127.0.0.1:8234/")
+                alive.assert_called_once_with(8234)
+
+            def urlopen(req, timeout=None):
+                if self._header_token(req) == "good":
+                    return self._Resp(b'{"connected": false}')
+                raise urllib.error.HTTPError(
+                    req.full_url, 401, "unauth", None, None)
+
+            with mock.patch.object(app.urllib.request, "urlopen",
+                                   side_effect=urlopen) as u:
+                self.assertEqual(
+                    app.bridge_window_url("http://127.0.0.1:8234/"),
+                    "http://127.0.0.1:8234/?token=good")
+                self.assertEqual(u.call_count, 2)
+                self.assertEqual(
+                    app.bridge_window_url("http://127.0.0.1:8234/?shell=1",
+                                          8234),
+                    "http://127.0.0.1:8234/?shell=1&token=good")
+            with mock.patch.object(app.urllib.request, "urlopen",
+                                   side_effect=self._http_error(401)):
+                self.assertEqual(
+                    app.bridge_window_url("http://127.0.0.1:8234/", 8234),
+                    "http://127.0.0.1:8234/")
+            with mock.patch.object(app.urllib.request, "urlopen") as u:
+                self.assertEqual(
+                    app.bridge_window_url("http://127.0.0.1:8234/?token=x",
+                                          8234),
+                    "http://127.0.0.1:8234/?token=x")
+                u.assert_not_called()
+
+            (Path(tmp) / "bridge.json").unlink()
+            with mock.patch.dict(os.environ, {"WEB_TOKEN": ""},
+                                 clear=False), \
+                    mock.patch.object(app.urllib.request, "urlopen") as u:
+                self.assertEqual(
+                    app.bridge_window_url("http://127.0.0.1:8234/", 8234),
+                    "http://127.0.0.1:8234/")
+                u.assert_not_called()
+
+    def test_real_bridge_token_probe_connected_vs_unauthorized(self):
+        srv = server.make_server(0, "127.0.0.1")
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(app, "data_dir",
+                                      return_value=Path(tmp)), \
+                    mock.patch.object(server, "WEB_TOKEN", "good-token"):
+                with mock.patch.dict(os.environ,
+                                     {"WEB_TOKEN": "wrong-token"},
+                                     clear=False):
+                    self.assertEqual(app.bridge_probe(port),
+                                     "unauthorized")
+                    self.assertFalse(app.bridge_alive(port))
+                with mock.patch.dict(os.environ,
+                                     {"WEB_TOKEN": "good-token"},
+                                     clear=False):
+                    self.assertEqual(app.bridge_probe(port), "connected")
+                    self.assertTrue(app.bridge_alive(port))
+                    self.assertTrue(app.wait_ready(port, timeout=1.0))
+                    self.assertEqual(
+                        app.bridge_window_url(
+                            "http://127.0.0.1:%d/" % port, port),
+                        "http://127.0.0.1:%d/?token=good-token" % port)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_smoke_test_sends_token_and_checks_state(self):
+        fake_srv = mock.Mock()
+        calls = []
+
+        def urlopen(req, timeout=None):
+            calls.append(req)
+            if isinstance(req, str):
+                return self._Resp(b"<html><body>ok</body></html>")
+            return self._Resp(b'{"connected": false}')
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"WEB_TOKEN": "smoke-secret"},
+                                clear=False), \
+                mock.patch.object(app, "data_dir", return_value=Path(tmp)), \
+                mock.patch.object(app, "start_bridge",
+                                  return_value=(fake_srv, 8123)), \
+                mock.patch.object(app, "wait_ready",
+                                  return_value=True) as ready, \
+                mock.patch.object(app.urllib.request, "urlopen",
+                                  side_effect=urlopen), \
+                mock.patch.object(server.PLAYER, "close") as pclose, \
+                mock.patch.object(app, "say") as say:
+            self.assertEqual(app.smoke_test(), 0)
+        ready.assert_called_once_with(8123)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], "http://127.0.0.1:8123/")
+        req = calls[1]
+        self.assertEqual(req.full_url, "http://127.0.0.1:8123/api/state")
+        self.assertEqual(self._header_token(req), "smoke-secret")
+        pclose.assert_called_once_with()
+        fake_srv.shutdown.assert_called_once_with()
+        fake_srv.server_close.assert_called_once_with()
+        self.assertEqual(say.call_count, 1)
+
+    def test_smoke_test_fails_when_bridge_not_ready_and_cleans_up(self):
+        fake_srv = mock.Mock()
+        with mock.patch.object(app, "start_bridge",
+                               return_value=(fake_srv, 8123)), \
+                mock.patch.object(app, "wait_ready", return_value=False), \
+                mock.patch.object(server.PLAYER, "close") as pclose:
+            with self.assertRaises(RuntimeError):
+                app.smoke_test()
+        pclose.assert_called_once_with()
+        fake_srv.shutdown.assert_called_once_with()
+        fake_srv.server_close.assert_called_once_with()
+
+
 class InstanceActivationTests(unittest.TestCase):
     class _Resp:
         def __init__(self, body=b'{"ok": true}', status=200):
@@ -611,6 +844,47 @@ class RunFlowTests(unittest.TestCase):
         wake.assert_called_once_with("http://127.0.0.1:8080/", show=True)
         opened.assert_not_called()
         lock.assert_not_called()
+
+    def test_unauthorized_default_bridge_starts_own_instance(self):
+        class FakeSrv:
+            def serve_forever(self):
+                pass
+
+            def shutdown(self):
+                pass
+
+            def server_close(self):
+                pass
+
+        fake_webview = types.ModuleType("webview")
+        lock = object()
+        with mock.patch.dict(sys.modules, {"webview": fake_webview}), \
+                mock.patch.object(app, "bridge_alive",
+                                  return_value=False) as alive, \
+                mock.patch.object(app, "wake_running_instance") as wake, \
+                mock.patch.object(app, "acquire_instance_lock",
+                                  return_value=lock), \
+                mock.patch.object(app, "start_bridge",
+                                  return_value=(FakeSrv(), 9001)) as start, \
+                mock.patch.object(app, "wait_ready",
+                                  return_value=True), \
+                mock.patch.object(app, "write_bridge_info") as wrote, \
+                mock.patch.object(app, "clear_bridge_info"), \
+                mock.patch.object(app, "bridge_window_url",
+                                  return_value="http://127.0.0.1:9001/?token=tok") as win_url, \
+                mock.patch.object(app, "open_window") as opened, \
+                mock.patch.object(app, "release_instance_lock") as release, \
+                mock.patch.object(server.PLAYER, "close"), \
+                mock.patch.object(server.QUEUE, "flush"):
+            self.assertEqual(app.run(), 0)
+        alive.assert_called_once_with(app.DEFAULT_PORT)
+        wake.assert_not_called()
+        start.assert_called_once_with()
+        wrote.assert_called_once_with(9001)
+        win_url.assert_called_once_with("http://127.0.0.1:9001/", 9001)
+        opened.assert_called_once_with(
+            fake_webview, "http://127.0.0.1:9001/?token=tok", False, False)
+        release.assert_called_once_with(lock)
 
     def test_minimized_second_instance_exits_without_window(self):
         fake_webview = types.ModuleType("webview")
@@ -2851,15 +3125,20 @@ class PlayerCoverTests(unittest.TestCase):
                                   mock.Mock(awaiting_confirm=False,
                                             snapshot=lambda: {})):
             try:
+                t0 = time.time()
                 result = player.control("refresh")
+                self.assertLess(time.time() - t0, 0.5)
+                self.assertEqual(result, {"ok": True, "pending": True,
+                                          "updated": False,
+                                          "cover_version": 0})
                 self.assertTrue(wait_until(
                     lambda: store.save_player_cover.call_count == 1))
+                self.assertTrue(wait_until(
+                    lambda: player.state["cover_version"] == 1))
             finally:
                 player.link = None
 
         read.assert_called_once_with(link, True)
-        self.assertEqual(result, {"ok": True, "updated": True,
-                                  "cover_version": 1})
         self.assertEqual(player.cover, fresh)
         self.assertEqual(player.cover_uuid, "u1")
         store.save_player_cover.assert_called_once_with(fresh, meta,
@@ -2873,18 +3152,22 @@ class PlayerCoverTests(unittest.TestCase):
         player.state.update(uuid="u1", meta=meta, cover_version=4)
         player.meta_uuid = "u1"
         with mock.patch.object(player, "_read_status",
-                               return_value={"uuid": "u1", "meta": meta}), \
+                               return_value={"uuid": "u1", "meta": meta}) as read, \
                 mock.patch.object(server, "COVERSTORE") as store, \
                 mock.patch.object(server, "QUEUE",
                                   mock.Mock(awaiting_confirm=False,
                                             snapshot=lambda: {})):
             try:
                 result = player.control("refresh")
+                self.assertTrue(wait_until(lambda: read.call_count == 1))
+                time.sleep(0.05)
             finally:
                 player.link = None
 
-        self.assertEqual(result, {"ok": True, "updated": False,
-                                  "cover_version": 4})
+        self.assertEqual(result, {"ok": True, "pending": True,
+                                  "updated": False, "cover_version": 4})
+        read.assert_called_once_with(link, True)
+        self.assertEqual(player.state["cover_version"], 4)
         self.assertIsNone(player.cover)
         store.save_player_cover.assert_not_called()
 
@@ -3433,11 +3716,14 @@ class CoverStoreTests(unittest.TestCase):
             store.song_hints.clear()
 
             with mock.patch.object(store, "_resolve_album",
-                                   return_value=None):
+                                   return_value=None) as resolve:
                 self.assertIsNone(store.get("Shared Album", "Artist B"))
+                self.assertTrue(wait_until(lambda: not store.inflight))
+                self.assertTrue(resolve.called)
             with mock.patch.object(store, "_player_artist",
-                                   return_value=None):
+                                   return_value=None) as artist:
                 self.assertEqual(store.get("Shared Album"), fresh)
+                artist.assert_not_called()
 
     def test_external_result_cannot_overwrite_honest_cover(self):
         external = b"\xff\xd8\xff" + b"E" * 9000
@@ -3653,6 +3939,349 @@ class CoverStoreTests(unittest.TestCase):
                 store.dir_index_at = time.time() - store.DIR_INDEX_TTL - 1
                 self.assertIn(store._dir_key("New Album"),
                               store._local_index())
+
+    def test_background_lookup_returns_fast_dedups_and_bumps_once(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            changes = []
+            store.on_change = lambda: changes.append(store.revision())
+            before = store.revision()
+            fresh = b"\xff\xd8\xff" + b"G" * 9000
+            keys = store._album_keys("Background Album", "Artist feat. Guest")
+            self.assertGreaterEqual(len(keys), 2)
+            started, release = threading.Event(), threading.Event()
+            calls = []
+
+            def resolve():
+                calls.append(1)
+                started.set()
+                self.assertTrue(release.wait(5))
+                return fresh
+
+            t0 = time.monotonic()
+            self.assertIsNone(store._through(keys, resolve, background=True))
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertTrue(started.wait(3))
+            t0 = time.monotonic()
+            self.assertIsNone(store._through(keys, resolve, background=True))
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertEqual(calls, [1])
+            release.set()
+            self.assertTrue(wait_until(
+                lambda: not store.inflight and len(changes) == 1))
+            self.assertEqual(store.revision(), before + 1)
+            self.assertEqual(changes, [before + 1])
+            for key in keys:
+                self.assertEqual(store.mem.get(key), fresh)
+
+    def test_player_artist_and_external_lookup_run_in_background(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            started, release = threading.Event(), threading.Event()
+            seen = []
+            fresh = b"\xff\xd8\xff" + b"B" * 4096
+
+            def player_artist(album):
+                started.set()
+                self.assertTrue(release.wait(5))
+                return "Player Artist"
+
+            def resolve(album, artist):
+                seen.append((album, artist))
+                return fresh
+
+            before = store.revision()
+            with mock.patch.object(store, "_player_artist",
+                                   side_effect=player_artist), \
+                    mock.patch.object(store, "_resolve_album",
+                                      side_effect=resolve):
+                t0 = time.monotonic()
+                self.assertIsNone(store.get("Unknown Album"))
+                self.assertLess(time.monotonic() - t0, 0.5)
+                self.assertTrue(started.wait(3))
+                release.set()
+                self.assertTrue(wait_until(lambda: not store.inflight))
+                self.assertEqual(seen, [("Unknown Album", "Player Artist")])
+                self.assertEqual(
+                    store.get("Unknown Album", "Player Artist"), fresh)
+            self.assertGreater(store.revision(), before)
+
+    def test_cached_cover_on_disk_answers_without_resolver(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            first = server.CoverStore()
+            key = first.key_of("Disk Album", "Artist")
+            data = b"\xff\xd8\xff" + b"D" * 9000
+            self.assertTrue(first._write(key, data))
+            second = server.CoverStore()
+            with mock.patch.object(second, "_resolve_album") as resolve:
+                self.assertEqual(second.get("Disk Album", "Artist"), data)
+                resolve.assert_not_called()
+
+    def test_memory_cache_lru_limits_items_and_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            store.MEM_MAX_ITEMS = 2
+            store.MEM_MAX_BYTES = 10_000
+            with store.lock:
+                store._mem_put_locked("a", b"a" * 100)
+                store._mem_put_locked("b", b"b" * 100)
+                self.assertEqual(store._mem_hit_locked(["a"]), b"a" * 100)
+                store._mem_put_locked("c", b"c" * 100)
+            self.assertIn("a", store.mem)
+            self.assertNotIn("b", store.mem)
+            self.assertIn("c", store.mem)
+            self.assertEqual(len(store.mem), 2)
+            self.assertEqual(store._mem_bytes, 200)
+
+            store.MEM_MAX_ITEMS = 10
+            store.MEM_MAX_BYTES = 250
+            with store.lock:
+                store.mem.clear()
+                store.miss_at.clear()
+                store._recount_mem_locked()
+                store._mem_put_locked("x", b"x" * 100)
+                store._mem_put_locked("y", b"y" * 100)
+                self.assertEqual(store._mem_hit_locked(["x"]), b"x" * 100)
+                store._mem_put_locked("z", b"z" * 100)
+            self.assertIn("x", store.mem)
+            self.assertNotIn("y", store.mem)
+            self.assertIn("z", store.mem)
+            self.assertLessEqual(store._mem_bytes, 250)
+
+            with store.lock:
+                store.mem.clear()
+                store.miss_at.clear()
+                store._recount_mem_locked()
+                store._mem_put_locked("big", b"B" * 400)
+            self.assertEqual(list(store.mem), ["big"])
+
+    def test_prune_disk_cleans_misses_parts_and_protects_keep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            covers = Path(tmp)
+            now = time.time()
+
+            def put(name, data, age):
+                path = covers / name
+                path.write_bytes(data)
+                os.utime(path, (now - age, now - age))
+                return path
+
+            keep = put("keep.jpg", b"k" * 100, 300)
+            b = put("b.jpg", b"b" * 100, 200)
+            c = put("c.jpg", b"c" * 100, 100)
+            old_miss = put("old.miss", b"", 150)
+            m1 = put("m1.miss", b"", 20)
+            m2 = put("m2.miss", b"", 10)
+            stale_part = put("x.jpg.dead.part", b"p" * 10, 7200)
+            fresh_part = put("y.jpg.beef.part", b"p" * 10, 5)
+            with mock.patch.object(server, "COVERS_DIR", covers):
+                store = server.CoverStore()
+                store.DISK_MAX_FILES = 2
+                store.DISK_MAX_BYTES = 10_000
+                store.MISS_MAX_FILES = 1
+                store.MISS_TTL = 100
+                store._prune_disk(keep="keep")
+            self.assertTrue(keep.exists())       # keep не удаляется даже старым
+            self.assertFalse(b.exists())
+            self.assertFalse(c.exists())
+            self.assertFalse(old_miss.exists())  # TTL .miss
+            self.assertFalse(m1.exists())        # лимит .miss
+            self.assertTrue(m2.exists())
+            self.assertFalse(stale_part.exists())
+            self.assertTrue(fresh_part.exists())
+
+    def test_prune_disk_enforces_byte_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            covers = Path(tmp)
+            now = time.time()
+            files = []
+            for idx, age in enumerate((300, 200, 100)):
+                path = covers / ("img%d.jpg" % idx)
+                path.write_bytes(bytes([65 + idx]) * 100)
+                os.utime(path, (now - age, now - age))
+                files.append(path)
+            with mock.patch.object(server, "COVERS_DIR", covers):
+                store = server.CoverStore()
+                store.DISK_MAX_FILES = 100
+                store.DISK_MAX_BYTES = 150
+                store._prune_disk()
+            self.assertFalse(files[0].exists())
+            self.assertFalse(files[1].exists())
+            self.assertTrue(files[2].exists())
+
+    def test_expired_misses_are_rechecked_in_memory_and_on_disk(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            covers = Path(tmp)
+            store = server.CoverStore()
+            store.MISS_TTL = 10
+            mem_key = "memkey"
+            store.mem[mem_key] = None
+            store.miss_at[mem_key] = time.time() - 20
+            fresh = b"\xff\xd8\xff" + b"T" * 4096
+            calls = []
+
+            def resolve():
+                calls.append(1)
+                return fresh
+
+            self.assertEqual(store._through([mem_key], resolve), fresh)
+            self.assertEqual(calls, [1])
+            self.assertEqual(store.mem.get(mem_key), fresh)
+
+            warm_key = "warmkey"
+            store.mem[warm_key] = None
+            store.miss_at[warm_key] = time.time()
+            self.assertIsNone(store._through([warm_key], resolve))
+            self.assertEqual(calls, [1])
+
+            disk_key = store.key_of("Disk", "Artist")
+            miss = covers / (disk_key + ".miss")
+            miss.write_bytes(b"")
+            old = time.time() - server.CoverStore.MISS_TTL - 10
+            os.utime(miss, (old, old))
+            self.assertIsNone(store._disk(disk_key))
+            self.assertFalse(miss.exists())
+
+    def test_external_queue_overflow_skips_lookup_and_cleans_inflight(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            store.EXTERNAL_WORKERS = 1
+            store.EXTERNAL_QUEUE_MAX = 1
+            started, release = threading.Event(), threading.Event()
+            calls = []
+            fresh = b"\xff\xd8\xff" + b"Q" * 4096
+
+            def slow():
+                calls.append(1)
+                started.set()
+                self.assertTrue(release.wait(5))
+                return fresh
+
+            k1 = store.key_of("One", "Artist")
+            k2 = store.key_of("Two", "Artist")
+            try:
+                self.assertIsNone(store._through([k1], slow, background=True))
+                self.assertTrue(started.wait(3))
+                with mock.patch.object(server, "log"):
+                    self.assertIsNone(
+                        store._through([k2], slow, background=True))
+                self.assertNotIn(k2, store.inflight)
+                self.assertEqual(calls, [1])
+                self.assertEqual(store._pending_external, 1)
+            finally:
+                release.set()
+            self.assertTrue(wait_until(
+                lambda: store._pending_external == 0))
+            self.assertNotIn(k1, store.inflight)
+            self.assertEqual(calls, [1])
+
+    def test_http_circuit_breaker_opens_backs_off_and_recovers(self):
+        store = server.CoverStore()
+        store.CB_FAILURES = 2
+        store.CB_COOLDOWN = 10.0
+        store.CB_MAX_COOLDOWN = 30.0
+        store.NICE_GAP = 0
+        host = "api.deezer.com"
+        url = "https://api.deezer.com/test"
+        with mock.patch.object(server.urllib.request, "urlopen",
+                               side_effect=OSError("down")) as urlopen, \
+                mock.patch.object(server, "log"):
+            for _ in range(2):
+                with self.assertRaises(OSError):
+                    store._http(url)
+            self.assertEqual(urlopen.call_count, 2)
+            with self.assertRaises(OSError) as ctx:
+                store._http(url)
+            self.assertIn("временно отключён", str(ctx.exception))
+            self.assertEqual(urlopen.call_count, 2)
+            self.assertFalse(store._cb_check(host))
+
+        with mock.patch.object(server.time, "time", return_value=1000.0):
+            first = store._cb_failure(host)
+            self.assertEqual(first["open_until"], 1020.0)
+        with mock.patch.object(server.time, "time", return_value=1001.0):
+            second = store._cb_failure(host)
+            self.assertEqual(second["open_until"], 1031.0)
+        with mock.patch.object(server.time, "time", return_value=2000.0):
+            self.assertTrue(store._cb_check(host))
+        store._cb_success(host)
+        self.assertNotIn(host, store._cb)
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return b"ok"
+
+        with mock.patch.object(server.urllib.request, "urlopen",
+                               return_value=Resp()):
+            self.assertEqual(store._http("https://itunes.apple.com/x"), b"ok")
+
+    def test_write_failure_does_not_bump_revision_or_notify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "not-a-dir"
+            blocker.write_text("x", encoding="utf-8")
+            with mock.patch.object(server, "COVERS_DIR", blocker / "covers"), \
+                    mock.patch.object(server, "log"):
+                store = server.CoverStore()
+                changes = []
+                store.on_change = lambda: changes.append(1)
+                self.assertFalse(
+                    store._write("k", b"\xff\xd8\xff" + b"x" * 200))
+                self.assertEqual(store.revision(), 0)
+                self.assertEqual(changes, [])
+
+    def test_player_cover_bumps_revision_once_for_all_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(server, "COVERS_DIR", Path(tmp)):
+            store = server.CoverStore()
+            changes = []
+            store.on_change = lambda: changes.append(store.revision())
+            fresh = b"\xff\xd8\xff" + b"A" * 9000
+            store.save_player_cover(fresh, {
+                "album": "Batch Album", "artist": "Batch Artist",
+                "title": "Batch Song"})
+            self.assertEqual(store.revision(), 1)
+            self.assertEqual(changes, [1])
+
+    def test_dir_index_is_scheduled_in_background_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Artist" / "Album").mkdir(parents=True)
+            started, release = threading.Event(), threading.Event()
+            real_walk = os.walk
+            calls = []
+
+            def slow_walk(*args, **kwargs):
+                calls.append(1)
+                started.set()
+                release.wait(5)
+                return real_walk(*args, **kwargs)
+
+            with mock.patch.object(server, "LOCAL_MUSIC_DIR", tmp), \
+                    mock.patch.object(server.os, "walk",
+                                      side_effect=slow_walk):
+                try:
+                    store = server.CoverStore()
+                    self.assertTrue(started.wait(3))
+                    store._schedule_dir_index()
+                    release.set()
+                    self.assertTrue(wait_until(
+                        lambda: store.dir_index is not None))
+                finally:
+                    release.set()
+                self.assertEqual(calls, [1])
+                self.assertIn(store._dir_key("Album"), store.dir_index)
+                self.assertFalse(store._dir_refreshing)
 
 
 class CatalogTests(unittest.TestCase):
@@ -4138,6 +4767,156 @@ class LinkLifecycleTests(unittest.TestCase):
         self.assertTrue(closed_cb.wait(2))
         self.assertTrue(ev.is_set())
         self.assertEqual(link.pending, {})
+
+    @staticmethod
+    def _sent_messages(sock):
+        reader = server.FrameReader()
+        messages = []
+        for chunk in list(sock.sent):
+            messages.extend(reader.feed(chunk))
+        return messages
+
+    def test_parallel_calls_are_sent_in_id_and_seq_order(self):
+        class SlowSock(self.FakeSock):
+            def sendall(self, data):
+                time.sleep(0.002)
+                super().sendall(data)
+
+        link = server.Link(SlowSock())
+        try:
+            barrier = threading.Barrier(6)
+            errors = []
+
+            def worker():
+                try:
+                    barrier.wait(2)
+                    link.call(server.A_PLAY_STATE, wait=0)
+                except Exception as e:
+                    errors.append(e)
+
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(3)
+                self.assertFalse(t.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(len(link.sock.sent), 12)
+            seqs = [struct.unpack_from("<I", f, 16)[0]
+                    for f in link.sock.sent]
+            self.assertEqual(seqs, [11, 11, 12, 12, 13, 13,
+                                    14, 14, 15, 15, 16, 16])
+            messages = self._sent_messages(link.sock)
+            self.assertEqual([m.id for m in messages], list(range(11, 17)))
+            self.assertEqual(link.msg_id, 17)
+            self.assertEqual(link.stream_seq, 17)
+            self.assertEqual(link.pending, {})
+        finally:
+            link.sock.close()
+
+    def test_call_times_out_waiting_for_send_lock(self):
+        link = server.Link(self.FakeSock())
+        try:
+            self.assertTrue(link._send_lock.acquire())
+            try:
+                t0 = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    link.call(server.A_PLAY_STATE, wait=0.05)
+                elapsed = time.monotonic() - t0
+            finally:
+                link._send_lock.release()
+            self.assertGreaterEqual(elapsed, 0.03)
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(link.pending, {})
+            self.assertFalse(link.closed)
+            self.assertEqual(link.sock.sent, [])
+            self.assertEqual(link.msg_id, 11)
+        finally:
+            link.sock.close()
+
+    def test_send_error_closes_transport_and_wakes_waiters(self):
+        class FailSock(self.FakeSock):
+            def __init__(self):
+                super().__init__()
+                self.fail = False
+
+            def sendall(self, data):
+                if self.fail:
+                    raise OSError("broken pipe")
+                super().sendall(data)
+
+        sock = FailSock()
+        link = server.Link(sock)
+        closes = []
+        link.on_close = lambda: closes.append(1)
+        results = []
+
+        def waiter():
+            try:
+                link.call(server.A_PLAY_STATE, wait=5)
+            except Exception as e:
+                results.append(e)
+
+        try:
+            thread = threading.Thread(target=waiter)
+            thread.start()
+            self.assertTrue(wait_until(lambda: len(link.pending) == 1))
+            sent_before = len(sock.sent)
+            sock.fail = True
+            with self.assertRaises(OSError):
+                link.call(server.A_VOLUME, wait=1)
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(results), 1)
+            self.assertIsInstance(results[0], ConnectionError)
+            self.assertTrue(sock.closed.is_set())
+            self.assertTrue(link.closed)
+            self.assertEqual(link.pending, {})
+            self.assertTrue(wait_until(lambda: len(closes) == 1))
+            time.sleep(0.05)
+            self.assertEqual(closes, [1])
+
+            with self.assertRaises(ConnectionError):
+                link.call(server.A_PLAY_STATE, wait=0.1)
+            self.assertEqual(len(sock.sent), sent_before)
+        finally:
+            sock.close()
+
+    def test_send_deadline_includes_sendall_time(self):
+        class SlowSendSock(self.FakeSock):
+            def sendall(self, data):
+                time.sleep(0.08)
+                super().sendall(data)
+
+        link = server.Link(SlowSendSock())
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                link.call(server.A_PLAY_STATE, wait=0.04)
+            elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.06)
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(link.pending, {})
+            self.assertFalse(link.closed)
+        finally:
+            link.sock.close()
+
+    def test_fail_pending_and_late_dispatch_do_not_break(self):
+        link = server.Link(self.FakeSock())
+        try:
+            ev, slot = threading.Event(), []
+            with link.lock:
+                link.pending[11] = (ev, slot)
+            link._fail_pending()
+            self.assertTrue(ev.is_set())
+            self.assertTrue(link.closed)
+            sig, body = server.encode_args([("u", 0)])
+            link._dispatch(server.Message(server.MSG_RETURN, 11, 1,
+                                          sig, body))
+            self.assertEqual(slot, [])
+            self.assertEqual(link.pending, {})
+        finally:
+            link.sock.close()
 
 
 class PlayerStateResetTests(unittest.TestCase):

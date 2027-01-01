@@ -20,7 +20,9 @@
 |---|---|
 | `app.py` | настольная оболочка: поднимает мост и открывает пульт в своём окне |
 | `server.py` | мост: браузер ⇄ HiByLink (TCP :4001). Только стандартная библиотека Python 3.8+ |
-| `index.html` | веб-интерфейс: один самодостаточный файл, без внешних зависимостей |
+| `index.html` | разметка веб-интерфейса (стили и скрипты - в `web/`) |
+| `web/src/` | исходники фронтенда: `styles.css` и ES-модули (`main.js`, `prefs.js`, `covers.js`, …), без UI-фреймворка |
+| `web/dist/` | собранные `app.js` и `app.css` (создаёт `npm run build`, в git не хранятся) |
 | `mock_player.py` | фиктивный плеер для проверки пульта без железа |
 | `HiByPlayer.spec` | сборка PyInstaller (Windows) |
 | `build_windows.bat` | сборка `dist\HiByPlayer.exe` |
@@ -31,6 +33,26 @@
 Формат протокола HiByLink восстановлен сообществом - первоисточник фактов:
 [geceo/hiby-remote-control](https://github.com/geceo/hiby-remote-control) (PROTOCOL.md,
 реверс HiBy Music APK). Реализация здесь написана с нуля по этой спецификации.
+
+## Фронтенд
+
+Фронтенд остаётся без UI-фреймворка: `index.html` содержит только разметку и
+ранний inline-скрипт темы, стили лежат в `web/src/styles.css`, логика разбита на
+ES-модули в `web/src/` (`main.js` - точка входа и DOM-логика, `api.js`, `toast.js`,
+`format.js`, `color.js`, `prefs.js`, `covers.js`, `virtual-list.js`). Сборка -
+`esbuild` в `web/dist/app.js` и `web/dist/app.css`; сервер отдаёт их по путям
+`/web/dist/app.js` и `/web/dist/app.css`.
+
+Для разработки и сборки нужен Node.js (npm):
+
+```bat
+npm install
+npm run build       rem web/dist/app.js + app.css
+npm run lint        rem Biome
+npm run typecheck   rem tsc --noEmit --checkJs (JSDoc)
+npm test            rem Vitest
+npm run check       rem typecheck + lint + test + build
+```
 
 ## Статус
 
@@ -111,9 +133,11 @@
 
 ## Быстрый старт
 
-Веб-версия (без окна приложения):
+Веб-версия (без окна приложения). Сначала один раз соберите фронтенд (нужен Node.js):
 
 ```bat
+npm install
+npm run build
 py -3.11 server.py
 rem откройте http://localhost:8080
 ```
@@ -241,20 +265,26 @@ build_windows.bat
 dist\HiByPlayer.exe
 ```
 
-Скрипт создаёт `.venv-build`, ставит зависимости и собирает один `.exe` без консоли.
+Скрипт создаёт `.venv-build`, ставит зависимости, собирает фронтенд (`npm ci` и
+`npm run build`) и упаковывает один `.exe` без консоли. Для сборки нужны Python
+3.11–3.13 и Node.js/npm.
 Если `py` не найден или сборка не стартует, выполните вручную (если нет `py`,
 замените `py -3.12` на `python` и проверьте `python --version`):
 
 ```bat
+npm ci
+npm run build
 py -3.12 -m venv .venv-build
 .venv-build\Scripts\activate
 python -m pip install -r requirements-build.txt
 pyinstaller --noconfirm HiByPlayer.spec
 ```
 
-Запуск из исходников без сборки:
+Запуск из исходников без упаковки в `.exe` (фронтенд нужно собрать заранее):
 
 ```bat
+npm install
+npm run build
 py -3.12 -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
@@ -451,7 +481,7 @@ py -3.11 server.py
 | `HIBY_COVER_CACHE` | `cover_cache/` рядом с server.py | где хранить скачанные обложки; приложение ставит папку в данных |
 | `HIBY_LOCAL_MUSIC_DIR` | - | путь к папке с музыкой (копия SD-карты): берутся cover.jpg/folder.jpg |
 | `HIBY_QUEUE_LEAD_MS` | 300 | за сколько мс до конца трека включать следующий из очереди (100–2000) |
-| `HIBY_STATIC` | папка `server.py` | где искать `index.html`; приложение ставит папку ресурсов |
+| `HIBY_STATIC` | папка `server.py` | где искать `index.html` и `web/dist`; приложение ставит папку ресурсов |
 | `HIBY_CONFIG` | `config.json` рядом с `server.py` | путь к конфигу; приложение ставит папку в данных |
 | `HIBY_QUEUE_FILE` | `queue.json` рядом с конфигом | где хранить клиентскую очередь |
 | `HIBY_VERBOSE` | 0 | подробные логи протокола и HTTP |
@@ -468,7 +498,7 @@ server.py  ── TCP :4001, бинарный протокол HiByLink ──�
 Веб-режим работает так же, только вместо окна приложения - браузер:
 
 ```
-браузер (index.html)
+браузер (index.html + web/dist/app.js)
    │  REST + SSE (Server-Sent Events)
    ▼
 server.py  ── TCP :4001, HiByLink ──▶  плеер

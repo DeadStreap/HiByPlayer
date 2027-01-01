@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -468,22 +469,101 @@ def _log_thread_exception(args):
         pass
 
 
+def _bridge_tokens(port):
+    """Токены для запроса к мосту: из bridge.json этого порта и WEB_TOKEN."""
+    tokens = []
+    info = read_bridge_info()
+    if isinstance(info, dict):
+        saved_port = info.get("port")
+        token = info.get("token")
+        if (isinstance(saved_port, int) and not isinstance(saved_port, bool)
+                and saved_port == port and isinstance(token, str)):
+            token = token.strip()
+            if token:
+                tokens.append(token)
+    env_token = os.environ.get("WEB_TOKEN", "").strip()
+    if env_token and env_token not in tokens:
+        tokens.append(env_token)
+    return tokens
+
+
+def _probe_bridge(port, timeout=1.0):
+    """Проверить мост на port: (состояние, подошедший токен).
+
+    401 означает, что мост жив, но не принял известный нам токен; это не
+    сетевая недоступность. Токен берём из bridge.json (для этого порта) и
+    из WEB_TOKEN. Возвращаем именно тот токен, с которым получен 200.
+    """
+    tokens = _bridge_tokens(port)
+    unauthorized = False
+    for token in (tokens or [""]):
+        req = urllib.request.Request("http://127.0.0.1:%d/api/state" % port)
+        if token:
+            req.add_header("X-HiBy-Token", token)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                try:
+                    data = json.loads(r.read().decode("utf-8"))
+                except ValueError:
+                    return "unavailable", ""
+                if isinstance(data, dict) and "connected" in data:
+                    return "connected", token
+                return "unavailable", ""
+        except urllib.error.HTTPError as e:
+            code = e.code
+            try:
+                e.close()
+            except Exception:
+                pass
+            if code == 401:
+                unauthorized = True
+                continue
+            return "unavailable", ""
+        except (OSError, ValueError):
+            return "unavailable", ""
+    return ("unauthorized" if unauthorized else "unavailable"), ""
+
+
+def bridge_probe(port, timeout=1.0):
+    """Состояние моста на port: 'connected', 'unauthorized' или 'unavailable'."""
+    return _probe_bridge(port, timeout=timeout)[0]
+
+
 def bridge_alive(port):
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/api/state" % port,
-                                    timeout=1) as r:
-            return "connected" in json.loads(r.read().decode("utf-8"))
-    except (OSError, ValueError):
-        return False
+    """Наш мост на port отвечает с известным токеном (не 401 и не чужой)."""
+    return bridge_probe(port) == "connected"
 
 
 def wait_ready(port, timeout=5.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if bridge_alive(port):
+        if bridge_probe(port) == "connected":
             return True
         time.sleep(0.1)
     return False
+
+
+def bridge_window_url(url, port=None):
+    """Добавить ?token=... к адресу окна, если мост защищён WEB_TOKEN.
+
+    Берём только проверенный токен: тот, с которым мост на port ответил 200.
+    """
+    if "token=" in (url or ""):
+        return url
+    if port is None:
+        try:
+            port = urllib.parse.urlsplit(url).port
+        except ValueError:
+            port = None
+    token = ""
+    if port is not None and _bridge_tokens(port):
+        state, token = _probe_bridge(port)
+        if state != "connected":
+            token = ""
+    if not token:
+        return url
+    sep = "&" if "?" in url else "?"
+    return url + sep + "token=" + urllib.parse.quote(token, safe="")
 
 
 def start_bridge(port=DEFAULT_PORT):
@@ -1359,7 +1439,8 @@ def run(debug=False, minimized=False):
         url = "http://127.0.0.1:%d/" % DEFAULT_PORT
         if existing_instance(url):
             return 0
-        open_window(webview, url, debug, minimized)
+        open_window(webview, bridge_window_url(url, DEFAULT_PORT),
+                    debug, minimized)
         return 0
 
     lock = acquire_instance_lock()
@@ -1371,7 +1452,7 @@ def run(debug=False, minimized=False):
         if url:
             if existing_instance(url):
                 return 0
-            open_window(webview, url, debug, minimized)
+            open_window(webview, bridge_window_url(url), debug, minimized)
             return 0
         lock = acquire_instance_lock()
         if lock is not None:
@@ -1389,7 +1470,8 @@ def run(debug=False, minimized=False):
         if not wait_ready(port):
             raise RuntimeError("мост не ответил на 127.0.0.1:%d" % port)
         write_bridge_info(port)           # Stream Deck ищет мост по этому файлу
-        open_window(webview, "http://127.0.0.1:%d/" % port, debug, minimized)
+        open_window(webview, bridge_window_url("http://127.0.0.1:%d/" % port,
+                                               port), debug, minimized)
     finally:
         try:
             if port is not None:
@@ -1417,10 +1499,19 @@ def smoke_test():
     try:
         if not wait_ready(port):
             raise RuntimeError("мост не ответил")
-        with urllib.request.urlopen("http://127.0.0.1:%d/" % port, timeout=3) as r:
+        base = "http://127.0.0.1:%d" % port
+        with urllib.request.urlopen(base + "/", timeout=3) as r:
             html = r.read().decode("utf-8", "replace")
         if "<html" not in html.lower():
             raise RuntimeError("index.html не отдан")
+        req = urllib.request.Request(base + "/api/state")
+        token = os.environ.get("WEB_TOKEN", "").strip()
+        if token:
+            req.add_header("X-HiBy-Token", token)
+        with urllib.request.urlopen(req, timeout=3) as r:
+            state = json.loads(r.read().decode("utf-8"))
+        if not isinstance(state, dict) or "connected" not in state:
+            raise RuntimeError("состояние моста не получено")
     finally:
         server.PLAYER.close()
         srv.shutdown()

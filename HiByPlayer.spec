@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 # Сборка только под Windows: один dist\HiByPlayer.exe без консоли.
-datas = [("index.html", "."), ("assets", "assets")]
+datas = [("index.html", "."), ("web/dist", "web/dist"), ("assets", "assets")]
 hiddenimports = ["server", "webview.platforms.winforms"]
 
 excludes = [

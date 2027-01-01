@@ -1,0 +1,21 @@
+{
+  "name": "hibyplayer-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Frontend HiByPlayer: ES-модули без UI-фреймворка",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "lint": "biome check web/src",
+    "format": "biome format --write web/src",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run lint && npm run test && npm run build"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

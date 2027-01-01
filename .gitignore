@@ -1,4 +1,5 @@
 cover_cache/
+node_modules/
 .venv/
 .venv-build/
 __pycache__/
